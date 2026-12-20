@@ -1,0 +1,647 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Préparer un trajet</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><text y='14' font-size='14'>&#9981;</text></svg>">
+<script src="/statiques/chart.umd.min.js"></script>
+<link rel="stylesheet" href="/statiques/leaflet.css">
+<script src="/statiques/leaflet.js"></script>
+<link rel="stylesheet" href="/statiques/commun.css">
+<style>
+/* --- Formulaire du trajet --- */
+.formulaire { display: grid; gap: 16px; }
+.lieux { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px 16px; }
+.champ input[type="text"], .champ input[type="number"] {
+  font: inherit; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--bordure);
+  background: var(--surface); color: var(--encre); min-width: 0;
+}
+.champ-lieu { position: relative; }
+.suggestions { position: absolute; z-index: 1000; left: 0; right: 0; top: 100%; margin-top: 4px;
+  background: var(--surface); border: 1px solid var(--bordure); border-radius: 8px;
+  box-shadow: 0 6px 20px rgba(0,0,0,0.12); overflow: hidden; }
+.suggestions button { display: block; width: 100%; text-align: left; font: inherit; font-size: 14px;
+  padding: 8px 12px; border: none; background: none; color: var(--encre); cursor: pointer; }
+.suggestions button:hover, .suggestions button:focus { background: var(--plan); outline: none; }
+.suggestions .precision { color: var(--encre-3); font-size: 12px; margin-left: 6px; }
+.lieu-retenu { font-size: 12px; color: var(--encre-3); min-height: 1em; }
+.options { display: flex; flex-wrap: wrap; gap: 10px 22px; align-items: center; font-size: 14px; color: var(--encre-2); }
+.options label { display: inline-flex; gap: 7px; align-items: center; cursor: pointer; }
+.options select { padding: 6px 10px; }
+#bloc-sur-place input { width: 90px; }
+
+/* --- Niveau du réservoir --- */
+.reservoir { border: 1px solid var(--bordure); border-radius: 8px; padding: 12px 14px; }
+.reservoir .titre { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.reservoir .titre b { font-size: 14px; }
+.reservoir .valeur { font-size: 20px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.reservoir input[type="range"] { width: 100%; margin: 10px 0 6px; accent-color: var(--serie-1); }
+.raccourcis { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.raccourcis .onglet { padding: 4px 11px; }
+.autonomie { display: inline-flex; gap: 6px; align-items: center; font-size: 13px; color: var(--encre-2); margin-left: auto; }
+.autonomie input { width: 84px; }
+
+details.voiture summary { cursor: pointer; font-weight: 600; font-size: 14px; color: var(--encre-2); }
+details.voiture[open] summary { margin-bottom: 12px; }
+
+/* --- Résultats --- */
+.conseil { font-size: 18px; line-height: 1.5; font-weight: 600; margin: 0 0 6px; letter-spacing: -0.01em; }
+.conseil-detail { color: var(--encre-2); font-size: 13.5px; margin: 0; }
+.chiffres { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin-top: 16px; }
+.chiffre { border: 1px solid var(--bordure); border-radius: 8px; padding: 10px 12px; }
+.chiffre .intitule { font-size: 12px; color: var(--encre-3); text-transform: uppercase; letter-spacing: 0.04em; }
+.chiffre .niveau { font-size: 21px; font-weight: 650; letter-spacing: -0.02em; margin-top: 3px; font-variant-numeric: tabular-nums; }
+.chiffre .precision { font-size: 12px; color: var(--encre-3); }
+.gain { color: var(--bien-texte); }
+.rang { display: inline-flex; width: 22px; height: 22px; border-radius: 50%; align-items: center;
+  justify-content: center; font-size: 12px; font-weight: 700; background: var(--encre); color: var(--surface); }
+.marque-arret { display: flex; align-items: center; justify-content: center; width: 30px; height: 30px;
+  border-radius: 50%; background: var(--encre); color: var(--surface); font: 700 13px/1 system-ui, sans-serif;
+  box-shadow: 0 0 0 3px rgba(255,255,255,0.95), 0 2px 8px rgba(0,0,0,0.4); }
+.pastille-prix.petite { font-size: 11px; padding: 3px 5px; opacity: 0.92; }
+.legende-carte .trait { display: inline-block; width: 18px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 6px; }
+.zone-graphe.reservoir-graphe { height: 260px; }
+.notes { font-size: 12.5px; color: var(--encre-3); margin: 12px 0 0; padding-left: 18px; }
+.notes li { margin: 3px 0; }
+.attente { color: var(--encre-2); font-size: 14px; }
+.erreur { color: var(--critique-texte); font-weight: 600; font-size: 14px; margin: 0; }
+td.retenue { font-weight: 650; }
+tr.meilleur td { font-weight: 650; }
+.second { color: var(--encre-3); font-size: 12px; font-weight: 400; }
+.explication { font-size: 13.5px; color: var(--encre-2); }
+.explication p { margin: 0 0 8px; }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <header>
+    <div>
+      <h1>Préparer un trajet</h1>
+      <p class="sous-titre">Où s'arrêter, et combien mettre, pour payer le moins possible.</p>
+    </div>
+    <a class="secondaire" href="/">← Prix et prévisions</a>
+  </header>
+
+  <section class="carte">
+    <form class="formulaire" id="formulaire" autocomplete="off">
+      <div class="lieux">
+        <div class="champ champ-lieu">
+          <label for="depart">Départ</label>
+          <input type="text" id="depart" placeholder="Commune ou adresse" required>
+          <div class="suggestions" id="suggestions-depart" hidden></div>
+          <span class="lieu-retenu" id="retenu-depart"></span>
+        </div>
+        <div class="champ champ-lieu">
+          <label for="arrivee">Destination</label>
+          <input type="text" id="arrivee" placeholder="Commune ou adresse" required>
+          <div class="suggestions" id="suggestions-arrivee" hidden></div>
+          <span class="lieu-retenu" id="retenu-arrivee"></span>
+        </div>
+      </div>
+
+      <div class="options">
+        <label><input type="checkbox" id="aller-retour"> Aller-retour</label>
+        <span id="bloc-sur-place" hidden>
+          <label>sur place <input type="number" id="sur-place" min="0" max="2000" step="5" value="0"> km</label>
+        </span>
+        <label>Carburant <select id="carburant"></select></label>
+        <label><input type="checkbox" id="eviter-autoroutes"> Éviter les autoroutes</label>
+      </div>
+
+      <div class="reservoir">
+        <div class="titre">
+          <b>Dans le réservoir au départ</b>
+          <span class="valeur" id="niveau-affiche">—</span>
+        </div>
+        <input type="range" id="niveau" min="0" max="100" step="1" value="40"
+               aria-label="Niveau du réservoir au départ, en pourcentage">
+        <div class="raccourcis">
+          <button type="button" class="onglet" data-part="0.125">Réserve</button>
+          <button type="button" class="onglet" data-part="0.25">¼</button>
+          <button type="button" class="onglet" data-part="0.5">½</button>
+          <button type="button" class="onglet" data-part="0.75">¾</button>
+          <button type="button" class="onglet" data-part="1">Plein</button>
+          <span class="autonomie">ou autonomie affichée
+            <input type="number" id="autonomie" min="0" max="2000" step="10" placeholder="km"> km</span>
+        </div>
+      </div>
+
+      <details class="voiture" id="voiture">
+        <summary>Ma voiture et mes préférences</summary>
+        <div class="champs">
+          <div class="champ"><label for="reservoir_l">Capacité du réservoir (L)</label>
+            <input type="number" id="reservoir_l" min="10" max="200" step="1">
+            <span class="note">Voir la notice ou la trappe à carburant.</span></div>
+          <div class="champ"><label for="reserve_l">Réserve à garder (L)</label>
+            <input type="number" id="reserve_l" min="0" max="50" step="0.5">
+            <span class="note">Le plan ne descend jamais en dessous.</span></div>
+          <div class="champ"><label for="conso_route">Consommation sur route (L/100 km)</label>
+            <input type="number" id="conso_route" min="2" max="30" step="0.1">
+            <span class="note">Routes, villes, nationales.</span></div>
+          <div class="champ"><label for="conso_voie_rapide">Sur voie rapide (L/100 km)</label>
+            <input type="number" id="conso_voie_rapide" min="2" max="30" step="0.1">
+            <span class="note">Au-delà de 95 km/h de moyenne.</span></div>
+          <div class="champ"><label for="cout_arret">Un arrêt me coûte (€)</label>
+            <input type="number" id="cout_arret" min="0" max="50" step="0.5">
+            <span class="note">On ne s'arrête que si le gain dépasse ce montant.</span></div>
+          <div class="champ"><label for="valeur_temps_h">Une heure de détour vaut (€)</label>
+            <input type="number" id="valeur_temps_h" min="0" max="200" step="1">
+            <span class="note">10 minutes de détour comptent pour le sixième.</span></div>
+          <div class="champ"><label for="detour_max_km">Détour accepté au plus (km)</label>
+            <input type="number" id="detour_max_km" min="0.5" max="30" step="0.5">
+            <span class="note">Aller et retour compris.</span></div>
+        </div>
+        <div class="actions-reglages" style="margin-top:14px">
+          <button type="button" class="secondaire" id="enregistrer-voiture">Garder ces réglages</button>
+          <p class="message-reglages" id="message-voiture"></p>
+        </div>
+      </details>
+
+      <div><button class="action" type="submit" id="calculer">Calculer le meilleur plan</button></div>
+    </form>
+  </section>
+
+  <section id="resultats" hidden>
+    <section class="carte" aria-live="polite">
+      <h2>Le plan conseillé</h2>
+      <p class="conseil" id="conseil"></p>
+      <p class="conseil-detail" id="conseil-detail"></p>
+      <div class="chiffres" id="chiffres"></div>
+    </section>
+
+    <section class="carte" id="bloc-arrets">
+      <h2>Les arrêts</h2>
+      <div class="defilement"><table id="tableau-arrets"></table></div>
+    </section>
+
+    <section class="carte">
+      <h2>Le trajet et ses stations</h2>
+      <div class="zone-carte" id="carte"></div>
+      <div class="legende-carte" id="legende-carte"></div>
+    </section>
+
+    <section class="carte">
+      <h2>Le réservoir le long du trajet</h2>
+      <div class="zone-graphe reservoir-graphe"><canvas id="graphe-reservoir"
+        aria-label="Niveau du réservoir en litres selon les kilomètres parcourus"></canvas></div>
+    </section>
+
+    <section class="carte">
+      <h2>Ce que le plan fait gagner</h2>
+      <div class="defilement"><table id="tableau-comparaisons"></table></div>
+      <p class="encart" id="lecture-comparaisons"></p>
+    </section>
+
+    <section class="carte">
+      <details>
+        <summary style="cursor:pointer;font-weight:600;color:var(--encre-2)">Toutes les stations du chemin
+          (<span id="nb-stations">0</span>)</summary>
+        <div class="defilement" style="margin-top:12px"><table id="tableau-stations"></table></div>
+      </details>
+      <ul class="notes" id="notes"></ul>
+    </section>
+
+    <section class="carte explication">
+      <h2>Comment c'est calculé</h2>
+      <p>Le trajet vient de l'IGN, découpé en tronçons dont on connaît la vitesse : au-delà de
+        95 km/h de moyenne, c'est la consommation sur voie rapide qui s'applique. Les stations
+        retenues sont celles qui bordent le tracé ; sur autoroute, seules celles de votre côté
+        de la chaussée, puisqu'on ne traverse pas. Les prix sont demandés en direct au fichier
+        officiel, et les stations en rupture sont écartées.</p>
+      <p>Le calcul essaie méthodiquement toutes les façons de faire — où s'arrêter, combien
+        mettre, au dixième de litre — et retient la moins chère. Il compte le carburant brûlé
+        par chaque détour, le temps d'arrêt et de détour, et la valeur de ce qui reste dans le
+        réservoir à l'arrivée, au prix où vous referiez le plein sur place. C'est ce qui lui
+        permet de dire s'il vaut mieux partir avec peu ou faire le plein avant, et s'il faut
+        rapporter du carburant bon marché de la route.</p>
+      <p>Les prix du retour sont ceux d'aujourd'hui : pour un retour lointain, ils auront pu
+        bouger d'ici là.</p>
+    </section>
+  </section>
+
+  <p class="erreur" id="erreur" hidden></p>
+  <p class="attente" id="attente" hidden>Calcul en cours : itinéraire, prix en direct, détours…</p>
+
+  <footer>Itinéraires et adresses : IGN (Géoplateforme). Prix : fichier officiel des prix des
+    carburants. Fonds de carte : contributeurs OpenStreetMap.</footer>
+</div>
+
+<script>
+/* --- Utilitaires ---------------------------------------------------------- */
+const encre = (role) => getComputedStyle(document.documentElement).getPropertyValue(role).trim();
+const virgule = (v, d) => v == null ? "—" : Number(v).toFixed(d).replace(".", ",");
+const euros = (v, d = 2) => v == null ? "—" : virgule(v, d) + " €";
+const litres = (v) => v == null ? "—" : virgule(v, v < 10 ? 1 : 0) + " L";
+const echapper = (t) => String(t ?? "").replace(/[&<>"']/g, (c) =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const memoire = {
+  lire(cle) { try { return JSON.parse(localStorage.getItem("trajet:" + cle)); } catch { return null; } },
+  ecrire(cle, v) { try { localStorage.setItem("trajet:" + cle, JSON.stringify(v)); } catch {} },
+};
+const duree = (minutes) => {
+  const h = Math.floor(minutes / 60), m = Math.round(minutes % 60);
+  return h ? `${h} h ${String(m).padStart(2, "0")}` : `${m} min`;
+};
+
+/* Même échelle que la carte de l'accueil : écart au prix médian du trajet. */
+const PALIERS_PRIX = [
+  { max: -5,       fond: "#184f95", encre: "#ffffff", nom: "5 cts ou plus sous la médiane" },
+  { max: -1.5,     fond: "#86b6ef", encre: "#0b0b0b", nom: "légèrement moins cher" },
+  { max: 1.5,      fond: "#e1e0d9", encre: "#0b0b0b", nom: "prix médian du trajet" },
+  { max: 5,        fond: "#eba0a0", encre: "#0b0b0b", nom: "légèrement plus cher" },
+  { max: Infinity, fond: "#d03b3b", encre: "#ffffff", nom: "5 cts ou plus au-dessus" },
+];
+const palier = (ecartCts) => PALIERS_PRIX.find((p) => ecartCts < p.max) || PALIERS_PRIX[4];
+
+/* --- Lieux ---------------------------------------------------------------- */
+const lieux = { depart: null, arrivee: null };
+
+function retenirLieu(champ, lieu) {
+  lieux[champ] = lieu;
+  document.getElementById(champ).value = lieu ? lieu.nom : "";
+  document.getElementById("retenu-" + champ).textContent =
+    lieu ? (lieu.precision ? `${lieu.precision} · ` : "") + "lieu retenu" : "";
+  document.getElementById("suggestions-" + champ).hidden = true;
+  if (lieu) memoire.ecrire(champ, lieu);
+}
+
+function brancherLieu(champ) {
+  const saisie = document.getElementById(champ);
+  const liste = document.getElementById("suggestions-" + champ);
+  let minuterie, derniere = "";
+  saisie.addEventListener("input", () => {
+    lieux[champ] = null;
+    document.getElementById("retenu-" + champ).textContent = "";
+    clearTimeout(minuterie);
+    minuterie = setTimeout(async () => {
+      const texte = saisie.value.trim();
+      if (texte.length < 3) { liste.hidden = true; return; }
+      derniere = texte;
+      try {
+        const reponse = await fetch("/api/lieux?q=" + encodeURIComponent(texte));
+        const donnees = await reponse.json();
+        if (texte !== derniere) return;
+        if (!reponse.ok) throw new Error(donnees.detail || "recherche indisponible");
+        liste.innerHTML = "";
+        donnees.lieux.forEach((l) => {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.innerHTML = `${echapper(l.nom)}<span class="precision">${echapper(l.precision)}</span>`;
+          b.onclick = () => retenirLieu(champ, l);
+          liste.appendChild(b);
+        });
+        liste.hidden = donnees.lieux.length === 0;
+      } catch (e) {
+        document.getElementById("retenu-" + champ).textContent = "Recherche d'adresse indisponible : " + e.message;
+      }
+    }, 250);
+  });
+  saisie.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !liste.hidden && liste.firstChild) {
+      e.preventDefault(); liste.firstChild.click();
+    }
+    if (e.key === "Escape") liste.hidden = true;
+  });
+  saisie.addEventListener("blur", () => setTimeout(() => { liste.hidden = true; }, 200));
+}
+
+/* --- Réservoir ------------------------------------------------------------ */
+const CHAMPS_VOITURE = ["reservoir_l", "reserve_l", "conso_route", "conso_voie_rapide",
+                        "cout_arret", "valeur_temps_h", "detour_max_km"];
+const nombre = (id) => parseFloat(String(document.getElementById(id).value).replace(",", "."));
+const capacite = () => nombre("reservoir_l") || 60;
+const niveauLitres = () => Math.round(capacite() * nombre("niveau") / 100 * 10) / 10;
+
+function afficherNiveau() {
+  document.getElementById("niveau-affiche").textContent =
+    `${litres(niveauLitres())} · ${document.getElementById("niveau").value} %`;
+}
+document.getElementById("niveau").addEventListener("input", () => {
+  document.getElementById("autonomie").value = "";
+  afficherNiveau();
+});
+document.querySelectorAll(".raccourcis [data-part]").forEach((b) => {
+  b.onclick = () => {
+    document.getElementById("niveau").value = Math.round(parseFloat(b.dataset.part) * 100);
+    document.getElementById("autonomie").value = "";
+    afficherNiveau();
+  };
+});
+/* L'autonomie affichée par l'ordinateur de bord se convertit en litres avec
+   la consommation moyenne : c'est ainsi qu'il la calcule lui-même. */
+document.getElementById("autonomie").addEventListener("input", () => {
+  const km = nombre("autonomie");
+  if (!(km >= 0)) return;
+  const moyenne = (nombre("conso_route") + nombre("conso_voie_rapide")) / 2 || 6.3;
+  const l = Math.min(capacite(), km * moyenne / 100);
+  document.getElementById("niveau").value = Math.round(l / capacite() * 100);
+  afficherNiveau();
+});
+document.getElementById("reservoir_l").addEventListener("input", afficherNiveau);
+document.getElementById("aller-retour").addEventListener("change", (e) => {
+  document.getElementById("bloc-sur-place").hidden = !e.target.checked;
+});
+
+async function enregistrerVoiture() {
+  const corps = { vehicule_carburant: document.getElementById("carburant").value };
+  const cles = { reservoir_l: "vehicule_reservoir_l", reserve_l: "vehicule_reserve_l",
+    conso_route: "vehicule_conso_route", conso_voie_rapide: "vehicule_conso_voie_rapide",
+    cout_arret: "trajet_cout_arret", valeur_temps_h: "trajet_valeur_temps_h",
+    detour_max_km: "trajet_detour_max_km" };
+  Object.entries(cles).forEach(([id, cle]) => { corps[cle] = document.getElementById(id).value; });
+  const zone = document.getElementById("message-voiture");
+  const reponse = await fetch("/api/vehicule", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(corps),
+  });
+  const donnees = await reponse.json();
+  zone.className = "message-reglages " + (reponse.ok ? "bon" : "mauvais");
+  zone.textContent = reponse.ok ? "Réglages enregistrés." : (donnees.detail || "Échec de l'enregistrement.");
+}
+document.getElementById("enregistrer-voiture").onclick = enregistrerVoiture;
+
+/* --- Calcul --------------------------------------------------------------- */
+async function calculer(evenement) {
+  evenement.preventDefault();
+  const erreur = document.getElementById("erreur");
+  erreur.hidden = true;
+  for (const champ of ["depart", "arrivee"]) {
+    if (!lieux[champ]) {
+      erreur.textContent = `Choisissez ${champ === "depart" ? "le départ" : "la destination"} dans la liste proposée.`;
+      erreur.hidden = false;
+      document.getElementById(champ).focus();
+      return;
+    }
+  }
+  const corps = {
+    depart: lieux.depart, arrivee: lieux.arrivee,
+    aller_retour: document.getElementById("aller-retour").checked,
+    km_sur_place: nombre("sur-place") || 0,
+    carburant: document.getElementById("carburant").value,
+    eviter_autoroutes: document.getElementById("eviter-autoroutes").checked,
+    niveau_depart_l: niveauLitres(),
+  };
+  CHAMPS_VOITURE.forEach((id) => { corps[id] = document.getElementById(id).value; });
+  memoire.ecrire("niveau", document.getElementById("niveau").value);
+  memoire.ecrire("aller_retour", corps.aller_retour);
+
+  const bouton = document.getElementById("calculer");
+  bouton.disabled = true;
+  document.getElementById("attente").hidden = false;
+  try {
+    const reponse = await fetch("/api/trajet", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(corps),
+    });
+    const donnees = await reponse.json();
+    if (!reponse.ok) throw new Error(donnees.detail || "Le calcul a échoué.");
+    afficher(donnees);
+  } catch (e) {
+    erreur.textContent = e.message;
+    erreur.hidden = false;
+    document.getElementById("resultats").hidden = true;
+  } finally {
+    bouton.disabled = false;
+    document.getElementById("attente").hidden = true;
+  }
+}
+document.getElementById("formulaire").addEventListener("submit", calculer);
+
+/* --- Résultats ------------------------------------------------------------ */
+function ouEst(a, allerRetour) {
+  const sens = allerRetour ? (a.sens === "retour" ? " du retour" : " de l'aller") : "";
+  return a.km_sens <= 5 && a.sens === "aller" ? "au départ" : `km ${virgule(a.km_sens, 0)}${sens}`;
+}
+
+function afficher(r) {
+  document.getElementById("resultats").hidden = false;
+  const t = r.trajet, p = r.plan;
+  document.getElementById("conseil").textContent = r.conseil;
+  document.getElementById("conseil-detail").textContent =
+    `${t.depart.nom} → ${t.arrivee.nom}${t.aller_retour ? " et retour" : ""} · `
+    + `${virgule(t.distance_km, 0)} km, ${duree(t.duree_min)} de route · `
+    + `consommation estimée ${litres(t.consommation_l)}.`;
+
+  const meilleureHabitude = r.comparaisons.reduce((m, c) => (m == null || c.gain > m.gain ? c : m), null);
+  const tuiles = [
+    ["À payer à la pompe", euros(p.depense),
+      p.arrets.length ? `${p.arrets.length} arrêt${p.arrets.length > 1 ? "s" : ""}` : "aucun arrêt"],
+    ["Restant à l'arrivée", litres(p.niveau_final), `vaut ${euros(p.valeur_restant)} à ${virgule(r.valeur_fin, 3)} €/L`],
+    ["Coût réel du trajet", euros(p.cout_trajet),
+      "carburant brûlé et temps des arrêts"],
+  ];
+  if (meilleureHabitude && meilleureHabitude.gain > 0.005) {
+    tuiles.push(["Gain sur l'habitude", `<span class="gain">${euros(meilleureHabitude.gain)}</span>`,
+      `par rapport à « ${meilleureHabitude.nom.toLowerCase()} »`]);
+  }
+  document.getElementById("chiffres").innerHTML = tuiles.map(([titre, valeur, precision]) =>
+    `<div class="chiffre"><div class="intitule">${titre}</div><div class="niveau">${valeur}</div>`
+    + `<div class="precision">${precision}</div></div>`).join("");
+
+  const arrets = p.arrets;
+  document.getElementById("bloc-arrets").hidden = arrets.length === 0;
+  // Quatre colonnes, deux lignes par case : le tableau tient sur un téléphone
+  // sans défiler, alors qu'une colonne par donnée en demandait sept.
+  const discret = (t) => `<br><span style="color:var(--encre-3);font-weight:400">${t}</span>`;
+  document.getElementById("tableau-arrets").innerHTML = `
+    <thead><tr><th></th><th>Où</th><th class="nombre">Mettre</th><th class="nombre">Payer</th></tr></thead>
+    <tbody>${arrets.map((a, i) => `<tr>
+      <td><span class="rang">${i + 1}</span></td>
+      <td class="identite"><span class="enseigne">${echapper(a.enseigne)}</span>
+        <span class="lieu">${echapper(a.ville)}</span>${a.autoroute ? '<span class="badge-autoroute">aire</span>' : ""}
+        ${discret(ouEst(a, t.aller_retour) + " · détour " + (a.detour_km < 0.05 ? "aucun"
+          : virgule(a.detour_km, 1) + " km" + (a.detour_min ? ", " + virgule(a.detour_min, 0) + " min" : "")))}</td>
+      <td class="nombre"><b>${a.plein ? "le plein" : litres(a.litres)}</b>${discret(a.plein ? "≈ " + litres(a.litres) : "&nbsp;")}</td>
+      <td class="nombre">${euros(a.cout)}${discret(virgule(a.prix, 3) + " €/L")}</td>
+    </tr>`).join("")}</tbody>`;
+
+  dessinerCarte(r);
+  dessinerReservoir(r);
+
+  const lignes = [{ nom: "Plan conseillé", explication: "le calcul ci-dessus", ...p, gain: 0, optimum: true },
+                  ...r.comparaisons];
+  document.getElementById("tableau-comparaisons").innerHTML = `
+    <thead><tr><th>Façon de faire</th><th class="nombre">Payé</th>
+      <th class="nombre">Coût réel</th><th class="nombre">Écart</th></tr></thead>
+    <tbody>${lignes.map((c) => `<tr class="${c.optimum ? "meilleur" : ""}">
+      <td class="identite">${echapper(c.nom)}<br><span class="second">${echapper(c.explication)}</span></td>
+      <td class="nombre">${euros(c.depense)}<br><span class="second">${c.arrets.length} arrêt${c.arrets.length > 1 ? "s" : ""}</span></td>
+      <td class="nombre">${euros(c.cout_trajet)}<br><span class="second">reste ${litres(c.niveau_final)}</span></td>
+      <td class="nombre">${c.optimum ? "—" : `+${euros(c.gain)}`}</td>
+    </tr>`).join("")}</tbody>`;
+  document.getElementById("lecture-comparaisons").textContent =
+    "« Coût réel » : le carburant brûlé et le temps des arrêts. Ce qu'il y a dans le réservoir "
+    + "au départ et à l'arrivée est compté au prix où vous referiez le plein sur place : c'est la "
+    + "seule façon juste de comparer deux plans qui n'arrivent pas avec le même niveau.";
+
+  document.getElementById("nb-stations").textContent = r.stations.length;
+  document.getElementById("tableau-stations").innerHTML = `
+    <thead><tr><th>Où</th><th>Station</th><th class="nombre">Prix</th><th class="nombre">Détour</th></tr></thead>
+    <tbody>${r.stations.map((s) => `<tr>
+      <td>${ouEst(s, t.aller_retour)}</td>
+      <td class="identite ${s.retenue ? "retenue" : ""}"><span class="enseigne">${echapper(s.enseigne)}</span>
+        <span class="lieu">${echapper(s.ville)}</span>${s.autoroute ? '<span class="badge-autoroute">aire</span>' : ""}</td>
+      <td class="nombre">${virgule(s.prix, 3)} €</td>
+      <td class="nombre">${s.detour_km < 0.05 ? "aucun" : (s.detour_mesure ? "" : "≈ ") + virgule(s.detour_km, 1) + " km"}</td>
+    </tr>`).join("")}</tbody>`;
+
+  const notes = [
+    `Prix ${r.prix_source === "en direct" ? "demandés en direct au fichier officiel" : r.prix_source}.`,
+    `Carburant restant compté à ${virgule(r.valeur_fin, 3)} €/L : ${r.valeur_fin_source}.`,
+    `Un arrêt compte ${euros(r.reglages.cout_arret)}, une heure de détour ${euros(r.reglages.valeur_temps_h, 0)} ; détour accepté jusqu'à ${virgule(r.reglages.detour_max_km, 1)} km.`,
+    "« ≈ » : détour estimé à vol d'oiseau ; les autres sont mesurés sur la route.",
+    ...r.avertissements,
+  ];
+  document.getElementById("notes").innerHTML = notes.map((n) => `<li>${echapper(n)}</li>`).join("");
+  document.getElementById("resultats").scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+let carte, coucheTrajet;
+function dessinerCarte(r) {
+  if (!carte) {
+    carte = L.map("carte", { scrollWheelZoom: false });
+    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      maxZoom: 18,
+      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+    }).addTo(carte);
+  }
+  if (coucheTrajet) coucheTrajet.remove();
+  coucheTrajet = L.layerGroup().addTo(carte);
+
+  // Aller en bleu, retour en orange : les deux couleurs de série de l'accueil.
+  const couleurs = [encre("--serie-1"), encre("--serie-2")];
+  r.trajet.traces.forEach((points, i) => {
+    L.polyline(points, { color: couleurs[i], weight: 5, opacity: 0.9,
+      dashArray: i === 1 ? "8 6" : null }).addTo(coucheTrajet);
+  });
+
+  const prix = r.stations.map((s) => s.prix).sort((a, b) => a - b);
+  const mediane = prix.length ? prix[Math.floor(prix.length / 2)] : 0;
+  // Une même station vue à l'aller et au retour n'est dessinée qu'une fois.
+  const dejaVues = new Set();
+  r.stations.slice().sort((a, b) => b.prix - a.prix).forEach((s, rang) => {
+    if (dejaVues.has(s.id)) return;
+    dejaVues.add(s.id);
+    const p = palier((s.prix - mediane) * 100);
+    L.marker([s.lat, s.lon], {
+      zIndexOffset: rang, riseOnHover: true,
+      icon: L.divIcon({ className: "",
+        html: `<div class="pastille-prix petite" style="background:${p.fond};color:${p.encre}">${virgule(s.prix, 3)}</div>`,
+        iconSize: [46, 20], iconAnchor: [23, 10] }),
+    }).bindPopup(`<b>${echapper(s.enseigne)} — ${virgule(s.prix, 3)} €</b><br>${echapper(s.ville)}`
+      + `<br><span style="color:#898781">${ouEst(s, r.trajet.aller_retour)} · détour `
+      + `${s.detour_km < 0.05 ? "aucun" : (s.detour_mesure ? "" : "≈ ") + virgule(s.detour_km, 1) + " km"}</span>`)
+      .addTo(coucheTrajet);
+  });
+  r.plan.arrets.forEach((a, i) => {
+    L.marker([a.lat, a.lon], { zIndexOffset: 5000,
+      icon: L.divIcon({ className: "", html: `<div class="marque-arret">${i + 1}</div>`,
+        iconSize: [30, 30], iconAnchor: [15, 15] }),
+    }).bindPopup(`<b>Arrêt ${i + 1} : ${echapper(a.enseigne)} ${echapper(a.ville)}</b><br>`
+      + `${a.plein ? "Faire le plein" : "Mettre " + litres(a.litres)} à ${virgule(a.prix, 3)} € · ${euros(a.cout)}`)
+      .addTo(coucheTrajet);
+  });
+  [[r.trajet.depart, "Départ"], [r.trajet.arrivee, "Destination"]].forEach(([l, nom]) => {
+    L.circleMarker([l.lat, l.lon], { radius: 7, color: "#ffffff", weight: 2,
+      fillColor: encre("--encre"), fillOpacity: 1 }).bindTooltip(`${nom} : ${echapper(l.nom)}`).addTo(coucheTrajet);
+  });
+
+  const tous = r.trajet.traces.flat();
+  carte.fitBounds(L.latLngBounds(tous).pad(0.08));
+  setTimeout(() => carte.invalidateSize(), 60);
+
+  document.getElementById("legende-carte").innerHTML =
+    `<span><span class="trait" style="background:${couleurs[0]}"></span>aller</span>`
+    + (r.trajet.traces.length > 1 ? `<span><span class="trait" style="background:${couleurs[1]}"></span>retour</span>` : "")
+    + `<span><span class="rang" style="width:16px;height:16px;font-size:10px">1</span> arrêt conseillé</span>`
+    + PALIERS_PRIX.map((p) => `<span><span class="puce" style="background:${p.fond}"></span>${p.nom}</span>`).join("");
+}
+
+let graphe;
+function dessinerReservoir(r) {
+  const points = r.profil.map((p) => ({ x: p.km, y: p.niveau }));
+  const capaciteL = r.vehicule.reservoir_l, reserveL = r.vehicule.reserve_l;
+  const total = r.trajet.distance_km;
+  const arrets = r.plan.arrets.map((a, i) => ({ x: a.km, y: a.niveau_depart, rang: i + 1, a }));
+  const couleur = encre("--serie-1");
+  const grille = encre("--grille"), texte = encre("--encre-3");
+  if (graphe) graphe.destroy();
+  graphe = new Chart(document.getElementById("graphe-reservoir"), {
+    type: "line",
+    data: { datasets: [
+      { label: "Niveau", data: points, borderColor: couleur, backgroundColor: couleur + "22",
+        fill: "origin", borderWidth: 2, pointRadius: 0, pointHitRadius: 6, tension: 0 },
+      { label: "Réserve", data: [{ x: 0, y: reserveL }, { x: total, y: reserveL }],
+        borderColor: encre("--critique-texte"), borderDash: [5, 4], borderWidth: 1.5,
+        pointRadius: 0, pointHitRadius: 0, fill: false },
+      { label: "Arrêts", data: arrets, type: "scatter", pointRadius: 6, pointHoverRadius: 8,
+        backgroundColor: encre("--encre"), borderColor: encre("--surface"), borderWidth: 2 },
+    ] },
+    options: {
+      responsive: true, maintainAspectRatio: false, animation: false,
+      interaction: { mode: "nearest", axis: "x", intersect: false },
+      scales: {
+        x: { type: "linear", min: 0, max: total, grid: { color: grille }, ticks: { color: texte,
+              callback: (v) => `${virgule(v, 0)} km` }, border: { color: grille } },
+        y: { min: 0, max: Math.ceil(capaciteL / 10) * 10, grid: { color: grille },
+             ticks: { color: texte, callback: (v) => `${v} L` }, border: { color: grille } },
+      },
+      plugins: {
+        legend: { display: false },
+        tooltip: { filter: (e) => e.datasetIndex !== 1, callbacks: {
+          title: (items) => `km ${virgule(items[0].parsed.x, 0)}`,
+          label: (c) => c.datasetIndex === 2
+            ? `Arrêt ${c.raw.rang} : ${c.raw.a.enseigne}, on repart avec ${litres(c.raw.a.niveau_depart)}`
+            : `Dans le réservoir : ${litres(c.parsed.y)}` } },
+      },
+    },
+    plugins: [{
+      // Étiquette directe sur la ligne de réserve, plutôt qu'une légende.
+      id: "etiquetteReserve",
+      afterDatasetsDraw(chart) {
+        const { ctx, chartArea, scales } = chart;
+        const y = scales.y.getPixelForValue(reserveL);
+        ctx.save();
+        ctx.fillStyle = encre("--critique-texte");
+        ctx.font = "600 11px system-ui, sans-serif";
+        ctx.textAlign = "right";
+        ctx.fillText(`réserve ${virgule(reserveL, 0)} L`, chartArea.right - 4, y - 5);
+        ctx.restore();
+      },
+    }],
+  });
+}
+
+/* --- Ouverture de la page -------------------------------------------------- */
+async function initialiser() {
+  brancherLieu("depart"); brancherLieu("arrivee");
+  let reglages = {};
+  try { reglages = await (await fetch("/api/vehicule")).json(); } catch {}
+  const select = document.getElementById("carburant");
+  (reglages.carburants || ["Gazole"]).forEach((c) => {
+    const o = document.createElement("option"); o.value = c; o.textContent = c; select.appendChild(o);
+  });
+  select.value = reglages.vehicule_carburant || "Gazole";
+  const correspondance = { reservoir_l: "vehicule_reservoir_l", reserve_l: "vehicule_reserve_l",
+    conso_route: "vehicule_conso_route", conso_voie_rapide: "vehicule_conso_voie_rapide",
+    cout_arret: "trajet_cout_arret", valeur_temps_h: "trajet_valeur_temps_h",
+    detour_max_km: "trajet_detour_max_km" };
+  Object.entries(correspondance).forEach(([id, cle]) => {
+    if (reglages[cle] != null) document.getElementById(id).value = reglages[cle];
+  });
+  const depart = memoire.lire("depart") || reglages.depart;
+  if (depart) retenirLieu("depart", depart);
+  const arrivee = memoire.lire("arrivee");
+  if (arrivee) retenirLieu("arrivee", arrivee);
+  const niveau = memoire.lire("niveau");
+  if (niveau != null) document.getElementById("niveau").value = niveau;
+  if (memoire.lire("aller_retour")) {
+    document.getElementById("aller-retour").checked = true;
+    document.getElementById("bloc-sur-place").hidden = false;
+  }
+  afficherNiveau();
+}
+initialiser();
+</script>
+</body>
+</html>

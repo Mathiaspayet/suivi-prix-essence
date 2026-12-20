@@ -1,9 +1,13 @@
 # ============================================================
 # GitHub Actions — Compilation et publication de l'image Docker
 # ============================================================
-# Déclenché à chaque push sur main. L'image est publiée sur le registre
-# de conteneurs de GitHub (ghcr.io), où Watchtower, sur le NAS, vient
-# la chercher pour redéployer tout seul.
+# Déclenché à chaque push sur main. Les tests automatiques passent d'abord ;
+# s'ils échouent, rien n'est publié. L'image est ensuite publiée sur le
+# registre de conteneurs de GitHub (ghcr.io), où Watchtower, sur le NAS,
+# vient la chercher pour redéployer tout seul.
+#
+# Une demande de fusion (pull request) ne lance que les tests : on vérifie
+# avant de fusionner, et seule la branche principale produit une image.
 #
 # Note : ce dépôt utilise « main » comme branche principale, là où
 # logiciel-gestion-locative utilise « master ». Le déclencheur doit
@@ -22,6 +26,8 @@ on:
       - "**.md"
       - "LICENSE"
       - ".gitignore"
+  pull_request:
+    branches: [main]
   # Permet aussi de relancer une compilation à la main depuis l'onglet
   # « Actions » de GitHub, sans avoir à pousser un commit pour rien.
   workflow_dispatch:
@@ -39,7 +45,33 @@ env:
   NOM_IMAGE: ${{ github.repository }}
 
 jobs:
+  tests:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Récupération du code
+        uses: actions/checkout@v4
+
+      # Même version de Python que l'image Docker (python:3.11-slim).
+      - name: Installation de Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Installation des dépendances
+        run: pip install -r requirements.txt
+
+      # Les tests n'appellent aucun service extérieur et travaillent dans
+      # une base temporaire (voir tests/__init__.py).
+      - name: Tests automatiques
+        run: python -m unittest discover -s tests -t . -v
+
   compiler-et-publier:
+    needs: tests
+    # Pas d'image pour une simple demande de fusion.
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read

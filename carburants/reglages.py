@@ -46,7 +46,25 @@ DEFINITIONS = {
     # Rayon autour duquel l'historique par station est reconstitué. Au-delà,
     # seuls les relevés accumulés jour après jour existent.
     "rayon_historique_km": {"defaut": "60",      "env": "RAYON_HISTORIQUE_KM"},
+    # --- Voiture et trajets (page « Préparer un trajet ») ---
+    # Valeurs de départ pour un diesel familial ; chacun les ajuste à sa
+    # voiture depuis la page, où elles sont enregistrées.
+    "vehicule_carburant":         {"defaut": "Gazole"},
+    "vehicule_reservoir_l":       {"defaut": "60"},
+    "vehicule_reserve_l":         {"defaut": "8"},
+    "vehicule_conso_route":       {"defaut": "5.8"},
+    "vehicule_conso_voie_rapide": {"defaut": "6.8"},
+    # Ce que coûte un arrêt (le temps passé à la pompe), et ce que vaut une
+    # heure de détour : sans eux, le calcul conseillerait de s'arrêter, ou de
+    # faire dix minutes de détour, pour gagner quelques centimes.
+    "trajet_cout_arret":          {"defaut": "2"},
+    "trajet_valeur_temps_h":      {"defaut": "15"},
+    "trajet_detour_max_km":       {"defaut": "5"},
 }
+
+# Réglages modifiables depuis la page des trajets, sans le mot de passe de
+# configuration : ils ne touchent ni à la messagerie ni aux alertes.
+REGLAGES_TRAJET = [c for c in DEFINITIONS if c.startswith(("vehicule_", "trajet_"))]
 
 SECRETS = {c for c, d in DEFINITIONS.items() if d.get("secret")}
 

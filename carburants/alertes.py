@@ -82,11 +82,13 @@ def _mouvement_brutal(carburant):
     import numpy as np
     import pandas as pd
 
+    # Le jour même est écarté : à l'heure de la collecte, sa moyenne n'est que
+    # celle de la veille recopiée.
     with base.connexion() as cx:
         serie = pd.read_sql_query(
             """SELECT date, prix_moyen FROM prix_national
-               WHERE carburant = ? ORDER BY date""",
-            cx, params=(carburant,), parse_dates=["date"],
+               WHERE carburant = ? AND date < ? ORDER BY date""",
+            cx, params=(carburant, dt.date.today().isoformat()), parse_dates=["date"],
         ).set_index("date")["prix_moyen"]
 
     if len(serie) < 400:

@@ -175,11 +175,21 @@ def extraire_stations(annee, identifiants, journal=print):
     return lignes
 
 
+# Variation en dessous de laquelle un prix est tenu pour inchangé : les prix
+# sont affichés au millième, un écart plus petit n'est qu'un arrondi.
+SEUIL_MOUVEMENT_STATION = 0.0005
+
+
 def agreger_annee(annee, journal=print):
     """Calcule les moyennes nationales quotidiennes d'une année.
 
-    Renvoie une liste de tuples prête à insérer en base :
-    (date, carburant, prix_moyen, prix_mini, prix_maxi, nb_stations).
+    Renvoie deux listes de tuples prêtes à insérer en base :
+
+    - les moyennes : (date, carburant, prix_moyen, prix_mini, prix_maxi,
+      nb_stations) ;
+    - la diffusion : (date, carburant, nb_stations, hausses_1j, baisses_1j,
+      hausses_7j, baisses_7j), soit le nombre de stations dont le prix a monté
+      ou baissé depuis la veille, et depuis sept jours.
     """
     debut_annee = dt.date(annee, 1, 1)
     fin_annee = dt.date(annee, 12, 31)
@@ -195,6 +205,8 @@ def agreger_annee(annee, journal=print):
     compte = {c: np.zeros(nb_jours, dtype=np.int32) for c in NOMS_XML}
     mini = {c: np.full(nb_jours, np.nan) for c in NOMS_XML}
     maxi = {c: np.full(nb_jours, np.nan) for c in NOMS_XML}
+    # Diffusion : hausses et baisses depuis la veille, puis depuis sept jours.
+    mouvements = {c: np.zeros((4, nb_jours), dtype=np.int32) for c in NOMS_XML}
 
     archive = chemin_archive(annee)
     nb_stations = 0
@@ -248,6 +260,15 @@ def agreger_annee(annee, journal=print):
                     np.fmin(mini[nom], serie, out=mini[nom])
                     np.fmax(maxi[nom], serie, out=maxi[nom])
 
+                    # Une station sans prix connu l'un des deux jours ne
+                    # compte ni en hausse ni en baisse.
+                    for ligne, decalage in ((0, 1), (2, 7)):
+                        ecart = np.zeros(nb_jours)
+                        ecart[decalage:] = np.nan_to_num(
+                            serie[decalage:] - serie[:-decalage], nan=0.0)
+                        mouvements[nom][ligne] += ecart > SEUIL_MOUVEMENT_STATION
+                        mouvements[nom][ligne + 1] += ecart < -SEUIL_MOUVEMENT_STATION
+
                 nb_stations += 1
                 if nb_stations % 2000 == 0:
                     journal(f"    {annee} : {nb_stations} stations lues…")
@@ -262,7 +283,16 @@ def agreger_annee(annee, journal=print):
     )
 
     lignes = []
+    diffusion = []
     for nom in NOMS_XML:
+        for indice in range(nb_jours_utiles):
+            n = int(compte[nom][indice])
+            if n:
+                date = (debut_annee + dt.timedelta(days=indice)).isoformat()
+                diffusion.append(
+                    (date, nom, n, *(int(v) for v in mouvements[nom][:, indice]))
+                )
+
         # Couverture habituelle de ce carburant sur l'année : sert de référence
         # pour repérer les jours où l'on ne connaît qu'une poignée de stations.
         couverture_max = int(compte[nom][:nb_jours_utiles].max(initial=0))
@@ -287,4 +317,17 @@ def agreger_annee(annee, journal=print):
                     n,
                 )
             )
-    return lignes
+    return lignes, diffusion
+
+
+def importer_annee(annee, journal=print):
+    """Lit l'archive d'une année et enregistre moyennes et diffusion en base.
+
+    Renvoie le nombre de moyennes nationales enregistrées.
+    """
+    from carburants import base
+
+    lignes, diffusion = agreger_annee(annee, journal=journal)
+    base.enregistrer_prix_national(lignes)
+    base.enregistrer_diffusion(diffusion)
+    return len(lignes)
