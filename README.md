@@ -3,7 +3,7 @@
 Une petite application web, à héberger chez soi, qui répond à une question
 précise : **faut-il faire le plein maintenant, ou attendre ?**
 
-Elle fait cinq choses :
+Elle fait six choses :
 
 - **comparer** les stations autour d'une commune, sur une carte ou en liste,
   triées par prix ou par distance, avec leur enseigne ;
@@ -11,7 +11,9 @@ Elle fait cinq choses :
   voisines, sur 24 heures et sur 7 jours, côte à côte ;
 - **suivre** l'évolution du prix et la comparer au cours du pétrole brut ;
 - **prévoir** le sens de la prochaine variation, et prévenir par courriel quand il change ;
-- **comparer des stations précises** en cochant leur courbe dans la liste.
+- **comparer des stations précises** en cochant leur courbe dans la liste ;
+- **préparer un trajet** : où s'arrêter, et combien mettre, pour payer le
+  moins possible sans faire de détour (voir plus bas).
 
 ---
 
@@ -45,20 +47,22 @@ ici ». C'était faux, et l'erreur vaut d'être signalée : un seul essai avait 
 fait, avec le gradient. La manière dont les arbres sont assemblés compte
 davantage que le fait d'en employer.
 
-Justesse mesurée sur des périodes que le modèle n'avait jamais vues
-(2019-2026, validation glissante) :
-
-Justesse **réellement constatée**, sur les prévisions déjà arrivées à échéance
-(février 2025 → aujourd'hui, plus de 6 500 prévisions jugées) :
+Justesse **constatée** sur les prévisions arrivées à échéance de janvier 2025
+à décembre 2026, rejouées jour par jour avec les seules informations dont
+l'outil disposait à chaque date (8 071 prévisions jugées ; voir plus bas
+pourquoi ce tableau a été refait en décembre 2026) :
 
 | Carburant | à 7 jours | à 14 jours | à 30 jours |
 |-----------|-----------|------------|------------|
-| Gazole    | 76 %      | 62 %       | 57 % ✗ |
-| SP95      | **84 %**  | 67 %       | 57 % ✗ |
-| SP98      | 81 %      | 65 %       | 55 % ✗ |
-| E10       | 77 %      | 63 %       | 49 % ✗ |
-| E85       | 88 %      | 83 %       | 65 % |
-| GPLc      | —         | 85 %       | 81 % |
+| Gazole    | 76 %      | 63 %       | 56 % ✗ |
+| SP95      | **80 %**  | 67 %       | 57 % ✗ |
+| SP98      | 78 %      | 65 %       | 57 % ✗ |
+| E10       | 76 %      | 62 %       | 57 % ✗ |
+| E85       | 81 %      | 87 %       | 70 % |
+| GPLc      | 100 %*    | 86 %       | 81 % |
+
+\* Sur 74 prévisions seulement : le GPLc bouge rarement d'un demi-centime en
+une semaine, et seules ces semaines-là sont jugées.
 
 Les cases marquées ✗ tombent sous les 60 % : **l'application refuse d'y donner
 un avis** et l'affiche comme « non communiqué ». Annoncer une tendance qu'on
@@ -68,20 +72,109 @@ sait fausse une fois sur deux rendrait un service douteux.
 d'être expliqué. La validation découpe l'historique en six périodes successives
 et moyenne les résultats — mais certaines périodes anciennes, comme la flambée
 de 2022, étaient bien plus faciles à prévoir que le marché actuel. Sur le gazole
-à trente jours, la moyenne des six annonce 66 % là où la dernière période seule
-en donne 58. Ce qui intéresse celui qui consulte la page n'est pas la moyenne
+à trente jours, la moyenne des six annonce 62 % là où le palmarès des deux
+dernières années en donne 56. Ce qui intéresse celui qui consulte la page n'est pas la moyenne
 des six dernières années, mais si l'outil voit juste **en ce moment**. C'est
 donc le palmarès réel qui s'affiche dès qu'il compte plus de cent prévisions
 jugées.
 
-Autrement dit : **à sept jours, l'outil se trompe environ une fois sur cinq.**
-À quatorze, une fois sur trois. À trente, il se tait.
+Autrement dit : **à sept jours, l'outil se trompe environ une fois sur quatre
+ou cinq.** À quatorze, une fois sur trois. À trente, il se tait.
 
 Encore ces erreurs ne se répartissent-elles pas régulièrement : elles arrivent
 par séries de plusieurs jours. Un second modèle apprend à reconnaître ces
 périodes et l'application y relève son exigence avant de se prononcer, en
 l'affichant (« ⚠ Période instable »). Le détail est plus bas, mais le principe
 tient en une phrase : **l'outil sait à peu près quand il ne sait pas.**
+
+### Décembre 2026 : la mesure trichait, sans le vouloir
+
+En cherchant à améliorer la prévision, on a d'abord vérifié qu'elle était bien
+mesurée. Elle ne l'était pas.
+
+Les cours du pétrole qu'emploie le modèle (Brent, gazole et essence de gros)
+viennent de l'EIA, l'agence américaine de l'énergie, qui ne les publie **qu'une
+fois par semaine** : le mercredi en fin d'après-midi, jusqu'au mardi. La FRED,
+qui les reprend, ne fait pas mieux, et son taux euro/dollar n'est mis à jour
+que le lundi soir. Le matin d'une collecte, les cours les plus récents ont donc
+de deux à dix jours.
+
+Or le modèle apprenait — et la validation le jugeait — avec les cours **du jour
+même**. Il s'habituait à une information qu'il n'aurait jamais en service.
+Rejoué jour par jour avec ce qu'on savait vraiment à chaque date (vingt-cinq
+périodes glissantes, 2022-2026) :
+
+| À 7 jours | Annoncé | Réellement obtenu | Règle « la tendance continue » |
+|-----------|---------|-------------------|--------------------------------|
+| Gazole    | 76 %    | 65 %              | 72 % |
+| SP95      | 84 %    | 73 %              | 76 % |
+| SP98      | 82 %    | 69 %              | 73 % |
+| E10       | 79 %    | 64 %              | 70 % |
+
+Dans les douze cas étudiés (quatre carburants, trois horizons), l'outil réel
+faisait **moins bien que la simple règle de tendance**. Le palmarès reconstitué
+sur les mois passés souffrait du même défaut, puisqu'il rejouait le modèle avec
+les mêmes cours.
+
+**Quatre corrections**, toutes en place :
+
+1. Chaque cotation est vue **telle qu'elle était publiée** le matin du calcul —
+   à l'apprentissage, à la validation, au palmarès comme à la prévision du
+   jour (`modele/caracteristiques.py`). Le modèle apprend enfin dans les
+   conditions où il sert.
+2. Le taux euro/dollar vient désormais de la **Banque centrale européenne**,
+   qui le publie chaque jour ouvré, et non plus de la FRED.
+3. La journée en cours n'est plus employée : au moment de la collecte,
+   l'archive n'en contient presque rien, et sa « moyenne » n'était que celle de
+   la veille recopiée.
+4. Une donnée **fraîche** a été ajoutée : la **diffusion** des mouvements entre
+   stations. Chaque jour, on compte combien de stations ont monté ou baissé
+   leur prix la veille, et sur sept jours. Une hausse du marché gagne le pays
+   en une à deux semaines, enseigne après enseigne : la part des stations qui
+   ont déjà bougé dit où en est le mouvement, et ce qui reste à venir pour les
+   autres. Elle se lit dans les prix de la veille, sans attendre aucune
+   publication.
+
+Sur les mêmes vingt-cinq périodes, cette diffusion fait gagner **de quatre à
+sept points à sept jours** par rapport à la règle de tendance, et l'emporte
+dans seize à vingt périodes sur vingt-cinq : un gain régulier, pas un coup de
+chance. À quatorze jours, le gain est plus mince (de −0,5 à +4 points). À
+trente jours, rien ne bat la règle de tendance.
+
+Justesse mesurée par l'application elle-même, sur des périodes que le modèle
+n'avait jamais vues, avec les cours tels que publiés (2019-2026, six
+périodes) :
+
+| Carburant | à 7 jours | à 14 jours | à 30 jours |
+|-----------|-----------|------------|------------|
+| Gazole    | **77 %** (tendance 74) | 69 % (67) | 62 % (61) |
+| SP95      | **83 %** (77) | 73 % (71) | 60 % — tendance |
+| SP98      | **81 %** (76) | 71 % (69) | 60 % — tendance |
+| E10       | **77 %** (72) | 69 % (67) | 60 % — tendance |
+| E85       | 77 % (76) | 82 % — tendance | 71 % — tendance |
+| GPLc      | **87 %** (79) | 78 % — tendance | 72 % — tendance |
+
+*Entre parenthèses, la règle de tendance. « — tendance » : c'est elle que
+l'application retient, parce qu'elle fait au moins aussi bien que les modèles.*
+
+Ces chiffres ressemblent à ceux qu'annonçait l'ancienne version. La différence
+est qu'ils sont, cette fois, ceux que l'outil obtient en service.
+
+**Est-ce le mieux qu'on puisse faire ?** Avec des données gratuites,
+probablement, à peu de chose près. L'expérience a aussi mesuré ce
+qu'apporterait un cours du pétrole **quotidien** (celui de la veille) : environ
+cinq points de plus sans la diffusion, presque rien avec elle — les deux disent
+la même chose. Et aucune source quotidienne gratuite n'est exploitable : Stooq
+exige désormais un calcul anti-robot, Yahoo refuse les requêtes automatiques,
+la FRED et l'EIA sont hebdomadaires. Au-delà, il faudrait s'abonner à des
+cotations professionnelles, pour un gain incertain.
+
+Au premier démarrage de cette version, l'application relit les archives
+annuelles pour calculer la diffusion (une à deux minutes par année),
+réentraîne et revalide tous les modèles, puis **refait le palmarès
+reconstitué** avec les cours tels que publiés. Comptez de trente minutes à une
+heure sur un petit NAS ; la page reste consultable pendant ce temps. Les
+prévisions réellement rendues jour après jour ne sont jamais touchées.
 
 ### Ce n'est pas le baril qu'il faut regarder
 
@@ -102,12 +195,16 @@ variations à venir — et dégrade même légèrement les résultats. Il a donc
 
 ### Pourquoi deux méthodes selon les carburants
 
-Le modèle statistique n'est pas retenu partout. Sur l'E85 et le GPLc, il se fait
-battre de dix à vingt-cinq points par une simple règle de tendance. La raison
-est limpide : ces carburants ne suivent pas le pétrole. L'E85 est de l'éthanol,
-dont le prix dépend de la betterave et de la canne à sucre ; le GPLc est du
-propane, négocié sur un autre marché. Les variables construites autour du baril
-de Brent n'y apportent rien et égarent le modèle.
+Le modèle statistique n'est pas retenu partout. Sur l'E85 et le GPLc, il se
+faisait battre de dix à vingt-cinq points par une simple règle de tendance. La
+raison est limpide : ces carburants ne suivent pas le pétrole. L'E85 est de
+l'éthanol, dont le prix dépend de la betterave et de la canne à sucre ; le GPLc
+est du propane, négocié sur un autre marché. Les variables construites autour
+du baril de Brent n'y apportent rien et égarent le modèle.
+
+La diffusion entre stations, elle, ne doit rien au pétrole : depuis son
+arrivée, le modèle reprend l'avantage à sept jours sur ces deux carburants
+(87 % contre 79 % sur le GPLc). Au-delà, la règle de tendance reste devant.
 
 Le programme mesure les deux méthodes à chaque entraînement et conserve celle
 qui a réellement gagné, carburant par carburant et horizon par horizon. La page
@@ -185,6 +282,10 @@ La question mérite d'être posée franchement, et elle a été traitée comme l
 autres : en mesurant. Deux familles bien plus lourdes que la forêt aléatoire
 ont concouru sur les mêmes données, avec la même validation.
 
+*Ces comparaisons datent d'avant la correction de décembre 2026 : leurs
+niveaux sont surestimés (cours du jour même). Le classement, lui, tient :
+toutes les méthodes profitaient du même biais.*
+
 **Réseaux de neurones.** Un réseau dense et un réseau récurrent (LSTM), les
 deux architectures que la littérature applique aux séries de prix.
 
@@ -240,22 +341,23 @@ toutes connues au moment de prévoir.
 
 Contrôlé comme le reste, en le réajustant à chaque fenêtre et en le jugeant sur
 la suivante, comme il le serait en service. Voici ce que le programme lui-même
-a mesuré et décidé au dernier entraînement :
+a mesuré et décidé au dernier entraînement (décembre 2026, cours tels que
+publiés) :
 
 | Cas | Écart médian | Fenêtres réussies | Verdict |
 |-----|--------------|-------------------|---------|
-| Gazole 7 j | **+22,8 pt** | 75 % | **retenu** |
-| E10 7 j | **+20,0 pt** | 82 % | **retenu** |
-| SP98 7 j | **+16,5 pt** | 70 % | **retenu** |
-| E10 14 j | **+13,3 pt** | 69 % | **retenu** |
-| Gazole 30 j | +16,7 pt | 57 % | écarté — irrégulier |
-| SP98 14 j | +16,0 pt | 54 % | écarté — irrégulier |
-| SP98 30 j | +13,3 pt | 57 % | écarté — irrégulier |
-| Gazole 14 j | +11,7 pt | 57 % | écarté — irrégulier |
-| SP95 7 j | +6,7 pt | 67 % | écarté — écart trop faible |
-| SP95 30 j | +6,7 pt | 62 % | écarté |
-| SP95 14 j | +0,0 pt | 33 % | écarté |
-| E10 30 j | −5,0 pt | 43 % | écarté |
+| SP95 7 j | **+17,7 pt** | 67 % | **retenu** |
+| SP98 14 j | **+16,7 pt** | 77 % | **retenu** |
+| Gazole 30 j | **+16,7 pt** | 67 % | **retenu** |
+| SP95 14 j | **+10,0 pt** | 67 % | **retenu** |
+| E10 7 j | **+10,0 pt** | 73 % | **retenu** |
+| E10 14 j | **+10,0 pt** | 69 % | **retenu** |
+| SP98 7 j | +13,3 pt | 60 % | écarté — irrégulier |
+| Gazole 7 j | +5,0 pt | 50 % | écarté |
+| Gazole 14 j | −8,3 pt | 43 % | écarté |
+
+Les trois cas à trente jours des essences n'y figurent pas : la règle de
+tendance y est retenue, et elle n'a pas d'erreurs à donner à apprendre.
 
 *L'écart est le taux d'erreur des jours signalés risqués moins celui des jours
 jugés sûrs. Un signal utilisable demande un écart franc **et** régulier : au
@@ -263,12 +365,11 @@ moins 8 points, et deux fenêtres sur trois réussies. Les deux conditions
 comptent — le gazole à trente jours affiche un écart de 17 points, mais une
 fenêtre sur deux seulement, ce qui ne vaut guère mieux qu'un tirage au sort.*
 
-Sur le gazole à sept jours, les jours signalés se trompent vingt-trois points
+Sur le SP98 à quatorze jours, les jours signalés se trompent dix-sept points
 plus souvent que les autres, et le signal tient sur trois fenêtres sur quatre.
-Quatre cas sur douze franchissent la barre ; les huit autres sont écartés,
-exactement comme une méthode battue en validation. L'E85 et le GPLc n'y
-figurent pas : ils tournent à la règle de tendance, qui n'a pas d'erreurs
-à donner à apprendre.
+Six cas franchissent la barre ; les autres sont écartés, exactement comme une
+méthode battue en validation. La liste change d'un entraînement à l'autre :
+c'est le programme qui décide, chaque mois, sur pièces.
 
 Ce veilleur ne rend pas la prévision meilleure. Il la rend plus prudente quand
 il le faut : les jours signalés, l'outil n'ose une recommandation qu'au-delà de
@@ -285,6 +386,8 @@ supposées.
 | Piste | Résultat |
 |-------|----------|
 | Prévoir le prix exact | 12 à 44 % **moins bien** que « le même prix qu'aujourd'hui » |
+| Cours du pétrole de la veille (source quotidienne) | +5 points sans la diffusion, presque rien avec ; aucune source gratuite exploitable |
+| Moyenne forêt + régression logistique | −3 à −8 points face à la forêt seule |
 | Arbres de gradient | derniers des trois familles testées |
 | Indice de peur du pétrole (OVX) | corrélation 0,03 avec l'avenir ; dégrade le modèle |
 | Marge de raffinage | n'ajoute rien aux cotations de gros dont elle dérive |
@@ -414,6 +517,69 @@ L'adresse ne figure plus dans le tableau — enseigne et commune suffisent à
 reconnaître une station — mais elle reste dans l'infobulle de la carte, qui est
 la vue de détail qu'on ouvre exprès, et c'est bien là qu'on a besoin de savoir
 où aller.
+
+---
+
+## Préparer un trajet : où s'arrêter, et combien mettre
+
+Le bouton **« Préparer un trajet »**, en haut de la page, ouvre une seconde
+page (`/trajet`). On y indique le départ et la destination, ce qu'il y a dans
+le réservoir, et si l'on fait l'aller-retour (avec, au besoin, les kilomètres
+roulés sur place). L'outil répond en une phrase — par exemple « Inutile de
+passer à la pompe avant de partir ; au km 105 de l'aller, faites le plein chez
+la station de Gradignan (1,778 €) » — puis détaille :
+
+- les **arrêts** conseillés, avec la quantité à mettre et le prix payé ;
+- une **carte** du trajet, chaque station du chemin marquée de son prix ;
+- le **niveau du réservoir** kilomètre par kilomètre, réserve comprise ;
+- ce que le plan fait **gagner** par rapport à deux habitudes : « plein avant
+  de partir » et « plein quand la jauge passe sous le quart ».
+
+### Ce qu'il calcule, et comment
+
+1. **L'itinéraire** vient du service gratuit de l'IGN (Géoplateforme), comme
+   la recherche des communes et adresses. Chaque tronçon est classé « voie
+   rapide » au-delà de 95 km/h de moyenne, ce qui permet d'appliquer la bonne
+   consommation : votre voiture consomme davantage sur autoroute.
+2. **Les stations du chemin** sont celles qui se trouvent à moins de quelques
+   kilomètres du tracé (5 km par défaut). Une station d'aire d'autoroute n'est
+   retenue que si elle est **de votre côté** : on ne traverse pas une
+   autoroute. Au retour, les côtés s'inversent.
+3. **Le détour** de chaque station est d'abord estimé, puis, pour les stations
+   que le plan retient, **mesuré pour de bon** par un second calcul
+   d'itinéraire (aller à la station, puis reprendre la route). Le plan est
+   recalculé tant qu'une mesure change la donne.
+4. **Les prix** sont ceux du jour, demandés en direct au fichier officiel ; une
+   station en rupture, ou dont le prix n'a pas été mis à jour depuis un mois,
+   est écartée.
+5. **L'optimisation** essaie toutes les façons de faire — où s'arrêter, et
+   combien mettre, au dixième de litre près — et garde la moins chère. Elle
+   compte le carburant brûlé pendant le détour, **le temps perdu** (2 € par
+   arrêt et 15 € de l'heure, réglables) et la **valeur de ce qui reste** dans le
+   réservoir à l'arrivée, au prix de la station la moins chère à moins de 10 km :
+   partir avec moins d'essence n'est une économie que si on la rachète moins
+   cher ailleurs.
+6. **La réserve** n'est jamais entamée, ni en route ni à l'arrivée.
+
+C'est ce qui permet de répondre à des questions comme « faut-il faire le plein
+avant de partir, ou plutôt sur place ? » ou « vaut-il mieux mettre vingt litres
+ici et finir le plein là-bas ? » sans les poser une à une.
+
+### À régler une fois : « Ma voiture et mes préférences »
+
+Dans la page, une section dépliable rassemble la capacité du réservoir (60 L
+par défaut), la réserve à ne pas entamer (8 L), les consommations sur route et
+sur voie rapide (5,8 et 6,8 L/100 km), le coût d'un arrêt, la valeur d'une
+heure et le détour maximal accepté. **Vérifiez la capacité du réservoir** : elle
+change tout au calcul des pleins. Le bouton « Enregistrer » les garde pour les
+fois suivantes.
+
+### Limites
+
+- Les prix sont ceux d'aujourd'hui : pour un retour lointain, ils auront pu
+  bouger d'ici là.
+- La page a besoin du service de l'IGN ; s'il ne répond pas, elle le dit.
+- France métropolitaine uniquement, comme le reste de l'application.
 
 ---
 
@@ -564,6 +730,19 @@ python scripts/entrainer.py --valider     # complet, une fois par mois
 uvicorn carburants.web.app:application --host 0.0.0.0 --port 8100
 ```
 
+### Tests automatiques
+
+```bash
+python -m unittest discover -s tests -t .
+```
+
+Ils travaillent dans une base temporaire, jamais dans la vraie (voir
+`tests/__init__.py`), et n'appellent aucun service extérieur. Les calculs
+d'argent de la page trajet y sont vérifiés deux fois : sur des cas calculés à
+la main, et contre une recherche exhaustive sur des trajets tirés au hasard.
+GitHub les exécute avant chaque publication de l'image : s'ils échouent, rien
+n'est déployé.
+
 ---
 
 ## D'où viennent les données
@@ -573,8 +752,10 @@ uvicorn carburants.web.app:application --host 0.0.0.0 --port 8100
 | Prix de ~9 800 stations | [data.economie.gouv.fr](https://data.economie.gouv.fr/explore/dataset/prix-des-carburants-en-france-flux-instantane-v2/) | continue |
 | Historique depuis 2019 | [donnees.roulez-eco.fr](https://donnees.roulez-eco.fr/) | quotidienne |
 | Enseignes des stations | [Référentiel enrichi par OpenStreetMap](https://www.data.gouv.fr/datasets/referentiel-des-noms-et-enseignes-de-stations-service-enrichi-par-openstreetmap) (ODbL) | quotidienne |
-| Baril de Brent | [FRED](https://fred.stlouisfed.org/series/DCOILBRENTEU) (Réserve fédérale de Saint-Louis) | jours ouvrés |
-| Taux euro/dollar | [FRED](https://fred.stlouisfed.org/series/DEXUSEU) | jours ouvrés |
+| Baril de Brent, gazole et essence de gros | [FRED](https://fred.stlouisfed.org/series/DCOILBRENTEU) (Réserve fédérale de Saint-Louis), ou en secours [l'EIA](https://www.eia.gov/dnav/pet/pet_pri_spt_s1_d.htm) dont elle reprend les chiffres | chaque mercredi, jusqu'au mardi |
+| Taux euro/dollar | [Banque centrale européenne](https://data.ecb.europa.eu/data/datasets/EXR), ou en secours la FRED | jours ouvrés, vers 16 h |
+| Itinéraires, communes et adresses | [Géoplateforme de l'IGN](https://geoservices.ign.fr/documentation/services/services-geoplateforme/itineraire) | à la demande |
+| Fond de carte | [OpenStreetMap](https://www.openstreetmap.org/copyright) | à la demande |
 
 Toutes sont gratuites et ne demandent aucune inscription.
 
@@ -601,14 +782,23 @@ carburants/
 │   └── marche.py          Brent et taux de change
 ├── modele/
 │   ├── caracteristiques.py   ce qu'on donne à voir au modèle
-│   └── entrainement.py       entraînement, évaluation, prévision
+│   ├── entrainement.py       entraînement, évaluation, prévision
+│   └── palmares.py           les prévisions passées, rejouées honnêtement
+├── trajet/
+│   ├── itineraire.py      itinéraire et recherche d'adresses (IGN)
+│   ├── couloir.py         stations le long du tracé, et de quel côté
+│   ├── optimisation.py    où s'arrêter et combien mettre (le calcul exact)
+│   └── plan.py            assemble le tout pour la page trajet
 └── web/
     ├── app.py             l'application web (FastAPI)
-    └── templates/         la page
+    ├── statiques/         styles et bibliothèques de la page
+    └── templates/         les deux pages
 scripts/
 ├── initialiser.py         constitution de l'historique, à lancer une fois
 ├── mettre_a_jour.py       tâche quotidienne
-└── entrainer.py           réentraînement à la demande
+├── entrainer.py           réentraînement à la demande
+└── reconstituer_palmares.py   palmarès des mois passés
+tests/                     tests automatiques
 ```
 
 Pour comprendre le projet, deux fichiers suffisent : `config.py` pour les

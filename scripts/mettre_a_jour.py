@@ -93,20 +93,24 @@ def mettre_a_jour(journal=print):
         ]
         if annees_manquantes:
             journal(
-                f"  historique : première collecte, {len(annees_manquantes)} "
-                f"années à reprendre (comptez cinq à dix minutes)"
+                f"  historique : {len(annees_manquantes)} années à lire dans les "
+                f"archives (comptez une à deux minutes par année)"
             )
         for annee in annees_manquantes:
             historique.telecharger_archive(annee)
-            base.enregistrer_prix_national(
-                historique.agreger_annee(annee, journal=lambda m: None)
-            )
+            historique.importer_annee(annee, journal=lambda m: None)
             journal(f"  historique : {annee} importée")
 
+        # Les premiers jours de janvier, l'archive de l'année écoulée n'avait
+        # pas encore reçu les relevés du 31 décembre lors de sa dernière
+        # lecture : on la relit une dernière fois.
+        if dt.date.today().timetuple().tm_yday <= 3:
+            historique.telecharger_archive(annee_courante - 1, forcer=True)
+            historique.importer_annee(annee_courante - 1, journal=lambda m: None)
+
         historique.telecharger_archive(annee_courante, forcer=True)
-        lignes = historique.agreger_annee(annee_courante, journal=lambda m: None)
-        base.enregistrer_prix_national(lignes)
-        journal(f"  moyennes nationales : {len(lignes)} lignes recalculées")
+        nb_lignes = historique.importer_annee(annee_courante, journal=lambda m: None)
+        journal(f"  moyennes nationales : {nb_lignes} lignes recalculées")
 
         # Historique des stations du voisinage et des stations suivies, afin
         # que leurs courbes ne soient pas vides le jour où l'on veut les
@@ -172,6 +176,15 @@ def mettre_a_jour(journal=print):
     except Exception as erreur:
         incidents.append("entraînement")
         journal(f"  entraînement : échec ({erreur})")
+
+    # Un palmarès reconstitué par une version antérieure, qui voyait les cours
+    # du pétrole du jour même, est refait honnêtement (une seule fois).
+    try:
+        from carburants.modele import palmares
+        palmares.refaire_si_biaise(journal)
+    except Exception as erreur:
+        incidents.append("palmarès reconstitué")
+        journal(f"  palmarès reconstitué : échec ({erreur})")
 
     # Consignation des prévisions du jour, puis jugement de celles qui
     # arrivent à échéance. C'est ce qui permet à l'application d'afficher son

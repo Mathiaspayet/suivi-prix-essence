@@ -61,6 +61,21 @@ SERIE_EURUSD = "DEXUSEU"       # combien de dollars pour 1 euro
 SERIE_GAZOLE_RAFFINE = "DHOILNYH"    # fioul domestique, très proche du gazole
 SERIE_ESSENCE_RAFFINEE = "DGASNYH"   # essence conventionnelle
 
+# Sources de secours, quand la FRED refuse l'accès (elle filtre les robots).
+# Les cotations pétrolières de la FRED sont recopiées de l'EIA, l'agence
+# américaine de l'énergie, qui les publie en fichiers Excel ; le taux
+# euro/dollar se prend alors à la Banque centrale européenne.
+URL_EIA_XLS = "https://www.eia.gov/dnav/pet/hist_xls/{fichier}.xls"
+SECOURS_EIA = {
+    "DCOILBRENTEU": "RBRTEd",                    # Brent
+    "DHOILNYH": "EER_EPD2F_PF4_Y35NY_DPGd",      # fioul n° 2, port de New York
+    "DGASNYH": "EER_EPMRU_PF4_Y35NY_DPGd",       # essence conventionnelle
+}
+URL_BCE_EURUSD = (
+    "https://data-api.ecb.europa.eu/service/data/EXR/D.USD.EUR.SP00.A"
+    "?format=csvdata&detail=dataonly"
+)
+
 # À quel produit de gros rattacher chaque carburant de la pompe.
 # L'E85 et le GPLc n'y figurent pas : le premier est de l'éthanol, le second du
 # propane, et ni l'un ni l'autre ne suit le marché du pétrole.

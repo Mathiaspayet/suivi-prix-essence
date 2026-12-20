@@ -34,6 +34,11 @@ def manques():
             cx, "SELECT COUNT(*) FROM station WHERE enseigne IS NULL"
         )
         derniere = cx.execute("SELECT MAX(date) FROM prix_station").fetchone()[0]
+        annees_sans_diffusion = cx.execute(
+            """SELECT COUNT(DISTINCT substr(date, 1, 4)) FROM prix_national
+               WHERE substr(date, 1, 4) NOT IN
+                     (SELECT DISTINCT substr(date, 1, 4) FROM diffusion)"""
+        ).fetchone()[0]
 
     if nb_stations == 0:
         trouvailles.append("le référentiel des stations est vide")
@@ -43,11 +48,23 @@ def manques():
         trouvailles.append("les moyennes nationales sont absentes")
     if nb_marche == 0:
         trouvailles.append("les cotations de marché sont absentes")
+    # Ajoutée après coup : une base déjà remplie n'a pas cette diffusion, que
+    # le modèle attend. Les archives des années concernées sont alors relues.
+    if annees_sans_diffusion:
+        trouvailles.append(
+            f"la diffusion des prix entre stations manque pour "
+            f"{annees_sans_diffusion} année(s)"
+        )
 
     # Une poignée de stations sans enseigne est normale : le référentiel en
     # couvre 98 %. Au-delà du quart, c'est qu'il n'a jamais été téléchargé.
     if nb_stations and sans_enseigne > nb_stations * 0.25:
         trouvailles.append("les enseignes ne sont pas renseignées")
+
+    from carburants.modele import palmares
+
+    if palmares.palmares_biaise():
+        trouvailles.append("le palmarès reconstitué est à refaire avec les cours tels que publiés")
 
     manquants = entrainement.modeles_manquants()
     if manquants:

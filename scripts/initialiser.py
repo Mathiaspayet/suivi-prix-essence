@@ -49,9 +49,8 @@ def main():
 
         taille = chemin.stat().st_size / 1048576
         print(f"  {annee} : {taille:.1f} Mo, analyse en cours…", flush=True)
-        lignes = historique.agreger_annee(annee, journal=lambda m: None)
-        base.enregistrer_prix_national(lignes)
-        print(f"  {annee} : {len(lignes)} lignes en base "
+        nb_lignes = historique.importer_annee(annee, journal=lambda m: None)
+        print(f"  {annee} : {nb_lignes} lignes en base "
               f"({time.time() - depart:.0f} s)", flush=True)
 
     print("-" * 58)

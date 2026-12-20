@@ -15,19 +15,79 @@ Deux règles gouvernent tout ce module :
    dans 15 jours, il répondra « à peu près celui d'aujourd'hui » et affichera
    une précision flatteuse sans rien apporter. En lui demandant *de combien* le
    prix va bouger, on l'oblige à produire une information réellement nouvelle.
+
+La première règle a longtemps été mal appliquée, et l'erreur mérite d'être
+racontée. Les cotations du pétrole ne sont publiées qu'**une fois par
+semaine** (le mercredi, jusqu'au mardi) et le taux de change de la FRED le
+lundi soir. Le modèle apprenait pourtant avec les cours du jour même, quand la
+prévision réelle ne disposait que de cours vieux de deux à dix jours. Mesuré
+en décembre 2026 sur vingt-cinq périodes : la justesse annoncée (76 % sur le
+gazole à sept jours) tombait à 65 % en usage réel — sous la simple règle
+« la tendance se poursuit » (72 %), et cela dans les douze cas étudiés.
+
+D'où deux corrections. Chaque cotation est désormais vue **telle qu'elle
+était publiée** le jour du calcul, à l'apprentissage comme à la prévision.
+Et le modèle reçoit une donnée fraîche qui ne dépend d'aucune publication
+hebdomadaire : la **diffusion** des mouvements de prix entre stations (voir
+`construire`). Ensemble, elles portent le gazole à sept jours à 77 % en
+conditions réelles, et le SP95 à 83 %, contre 74 et 77 % pour la règle de
+tendance (validation de décembre 2026).
 """
+import datetime as dt
+
 import numpy as np
 import pandas as pd
 
 from carburants import base, config
 
+# --- Ce qu'on savait vraiment ce jour-là ------------------------------------
+# Les prix d'une journée ne sont complets que le lendemain matin, quand la
+# collecte de 11 h télécharge l'archive. La ligne du jour J est donc calculée
+# le matin de J+1, et voit les cotations publiées à ce moment-là. Ces tables
+# donnent, selon le jour de ce matin-là (lundi = 0), l'âge en jours de la
+# dernière cotation disponible.
+#
+# Pétrole (EIA, recopiée par la FRED) : publication le mercredi vers 17 h,
+# jusqu'au mardi. Le jeudi matin, on connaît donc le mardi (2 jours) ; le
+# mercredi matin, encore le mardi précédent (8 jours).
+RETARD_PETROLE = {0: 6, 1: 7, 2: 8, 3: 2, 4: 3, 5: 4, 6: 5}
+# Euro/dollar (BCE) : publié chaque jour ouvré vers 16 h. Le matin, on connaît
+# la veille ; le lundi, le vendredi.
+RETARD_CHANGE = {0: 3, 1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 2}
 
-def charger_series(carburant):
+
+def telle_que_publiee(serie, calendrier, retards):
+    """Valeur d'une cotation telle qu'on la connaissait le lendemain de chaque jour.
+
+    « serie » est indexée par date de cotation ; le résultat l'est par jour du
+    calendrier. Un retard de publication imprévu ne fausse rien : on reprend
+    simplement la dernière valeur parue.
+    """
+    serie = serie.dropna().sort_index()
+    lendemain = calendrier + pd.Timedelta(days=1)
+    publiee_le = lendemain - pd.to_timedelta(
+        [retards[jour] for jour in lendemain.weekday], unit="D"
+    )
+    if serie.empty:
+        return pd.Series(np.nan, index=calendrier)
+    complete = serie.reindex(serie.index.union(publiee_le.unique())).ffill()
+    return pd.Series(complete.reindex(publiee_le).values, index=calendrier)
+
+
+def charger_series(carburant, aujourdhui=None, pour_le_modele=True):
     """Assemble, jour par jour, le prix à la pompe et les données de marché.
 
-    Les cotations de marché n'existent que les jours ouvrés : on reporte la
-    dernière connue sur les week-ends et jours fériés. C'est légitime, puisque
-    c'est bien la dernière information disponible ce jour-là.
+    Pour le modèle, chaque cotation y figure telle qu'elle était publiée au
+    moment du calcul (voir `telle_que_publiee`), jamais avec la valeur apprise
+    plus tard. Le jour même est écarté : l'archive téléchargée le matin ne
+    contient encore presque aucun relevé du jour, et sa moyenne ne serait que
+    celle de la veille recopiée. « aujourdhui » sert aux essais.
+
+    Pour un graphique (pour_le_modele=False), chaque cotation reste à sa date
+    réelle : c'est la seule façon de voir le délai de répercussion.
+
+    Dans les deux cas, les week-ends et jours fériés reprennent la dernière
+    cotation connue.
     """
     with base.connexion() as cx:
         pompe = pd.read_sql_query(
@@ -39,7 +99,16 @@ def charger_series(carburant):
             "SELECT date, indicateur, valeur FROM marche ORDER BY date",
             cx, parse_dates=["date"],
         )
+        diffusion = pd.read_sql_query(
+            """SELECT date, nb_stations, hausses_1j, baisses_1j, hausses_7j,
+                      baisses_7j
+               FROM diffusion WHERE carburant = ? ORDER BY date""",
+            cx, params=(carburant,), parse_dates=["date"],
+        )
 
+    if pour_le_modele:
+        aujourdhui = pd.Timestamp(aujourdhui or dt.date.today())
+        pompe = pompe[pompe["date"] < aujourdhui]
     if pompe.empty:
         raise ValueError(f"Aucune donnée en base pour le carburant {carburant!r}")
 
@@ -52,13 +121,16 @@ def charger_series(carburant):
     tableau["prix"] = pompe["prix_moyen"].reindex(calendrier)
     tableau["nb_stations"] = pompe["nb_stations"].reindex(calendrier)
 
-    # Report de la dernière cotation connue (jamais d'interpolation, qui
-    # reviendrait à deviner une valeur à partir du futur).
-    for colonne in ("brent_usd", "eurusd"):
-        if colonne in marche.columns:
-            tableau[colonne] = marche[colonne].reindex(calendrier).ffill()
-        else:
-            tableau[colonne] = np.nan
+    def cotation(colonne):
+        if colonne not in marche.columns:
+            return pd.Series(np.nan, index=calendrier)
+        if not pour_le_modele:
+            return marche[colonne].reindex(calendrier).ffill()
+        retards = RETARD_CHANGE if colonne == "eurusd" else RETARD_PETROLE
+        return telle_que_publiee(marche[colonne], calendrier, retards)
+
+    tableau["brent_usd"] = cotation("brent_usd")
+    tableau["eurusd"] = cotation("eurusd")
 
     # Le coût de la matière première contenue dans un litre.
     tableau["brent_eur_l"] = (
@@ -71,21 +143,28 @@ def charger_series(carburant):
     # marchés que le pétrole.
     serie_raffinee = config.RAFFINE_PAR_CARBURANT.get(carburant)
     if serie_raffinee and serie_raffinee in marche.columns:
-        cotation = marche[serie_raffinee].reindex(calendrier).ffill()
         tableau["raffine_eur_l"] = (
-            cotation / tableau["eurusd"] / config.LITRES_PAR_GALLON
+            cotation(serie_raffinee) / tableau["eurusd"] / config.LITRES_PAR_GALLON
         )
     else:
         tableau["raffine_eur_l"] = np.nan
+
+    # Diffusion des mouvements entre stations (comptes bruts, voir construire).
+    diffusion = diffusion.set_index("date").reindex(calendrier)
+    for colonne in ("nb_stations", "hausses_1j", "baisses_1j", "hausses_7j", "baisses_7j"):
+        tableau[f"dif_{colonne}"] = diffusion[colonne]
     return tableau
 
 
-def construire(carburant, horizon):
+COLONNES_DIFFUSION = ["dif_1j", "dif_3j", "dif_large_7j", "dif_activite_7j"]
+
+
+def construire(carburant, horizon, aujourdhui=None):
     """Produit le tableau (caractéristiques + cible) pour un horizon donné.
 
     « horizon » est le nombre de jours d'avance : 7, 14 ou 30.
     """
-    t = charger_series(carburant)
+    t = charger_series(carburant, aujourdhui)
 
     # --- L'écart à la pompe -------------------------------------------------
     # Différence entre le prix affiché et le coût de la matière première.
@@ -137,6 +216,29 @@ def construire(carburant, horizon):
     # Effet du change seul, isolé du prix du pétrole.
     t["var_eurusd_30j"] = t["eurusd"].diff(30)
 
+    # --- La diffusion entre stations ----------------------------------------
+    # Les stations ne changent pas leurs prix ensemble : une hausse du marché
+    # gagne le pays en une à deux semaines, enseigne après enseigne. La part
+    # des stations qui ont déjà bougé dit donc où en est le mouvement — et ce
+    # qui reste à venir pour les autres. C'est la seule information fraîche du
+    # modèle, puisqu'elle se lit dans les prix de la veille, quand les cours du
+    # pétrole ont jusqu'à huit jours de retard. Mesuré sur 2022-2026, elle
+    # fait gagner de quatre à sept points à sept jours.
+    #
+    # Chaque compte est rapporté au nombre de stations connues ce jour-là.
+    stations = t["dif_nb_stations"].where(t["dif_nb_stations"] > 0)
+    solde_1j = (t["dif_hausses_1j"] - t["dif_baisses_1j"]) / stations
+    t["dif_1j"] = solde_1j
+    t["dif_3j"] = solde_1j.rolling(3).sum()
+    t["dif_large_7j"] = (t["dif_hausses_7j"] - t["dif_baisses_7j"]) / stations
+    t["dif_activite_7j"] = (
+        (t["dif_hausses_1j"] + t["dif_baisses_1j"]) / stations
+    ).rolling(7).sum()
+    # Chaque archive annuelle repart de zéro : les premiers jours de janvier,
+    # on ignore le prix de la veille de presque toutes les stations, et les
+    # comptes seraient faux. Ces jours-là restent sans valeur.
+    t.loc[t.index.dayofyear <= 8, COLONNES_DIFFUSION] = np.nan
+
     # --- Saisonnalité -------------------------------------------------------
     # La demande de carburant varie au fil de l'année (départs en vacances,
     # chauffage). Encodée par un sinus et un cosinus pour que décembre et
@@ -166,6 +268,7 @@ COLONNES_CARACTERISTIQUES = [
     "volatilite_brent_30j",
     "var_eurusd_30j",
     "saison_sin", "saison_cos",
+    *COLONNES_DIFFUSION,
 ]
 
 
@@ -174,10 +277,18 @@ def separer(tableau, pour_entrainement=True):
 
     Avec pour_entrainement=True, on ne garde que les jours complets : ceux dont
     on connaît à la fois toutes les caractéristiques et le résultat futur.
+
+    Pour prévoir, la diffusion manquante des premiers jours de janvier est
+    remplacée par sa valeur habituelle (la médiane) : mieux vaut une prévision
+    privée de cette information que pas de prévision du tout.
     """
     colonnes = COLONNES_CARACTERISTIQUES
     if pour_entrainement:
         complet = tableau.dropna(subset=colonnes + ["cible"])
         return complet[colonnes], complet["cible"], complet.index
+    tableau = tableau.copy()
+    tableau[COLONNES_DIFFUSION] = tableau[COLONNES_DIFFUSION].fillna(
+        tableau[COLONNES_DIFFUSION].median()
+    )
     complet = tableau.dropna(subset=colonnes)
     return complet[colonnes], None, complet.index

@@ -95,12 +95,17 @@ def brut():
 
 
 def pompe(carburant):
-    """Moyenne nationale à la pompe : 24 heures et sept jours, en centimes."""
+    """Moyenne nationale à la pompe : 24 heures et sept jours, en centimes.
+
+    Le jour même est écarté : l'archive lue le matin n'en contient encore
+    aucun relevé, et sa moyenne n'est que celle de la veille recopiée — la
+    variation sur 24 heures s'affichait ainsi toujours « stable ».
+    """
     with base.connexion() as cx:
         lignes = cx.execute(
             """SELECT date, prix_moyen FROM prix_national
-               WHERE carburant = ? ORDER BY date DESC LIMIT 40""",
-            (carburant,),
+               WHERE carburant = ? AND date < ? ORDER BY date DESC LIMIT 40""",
+            (carburant, dt.date.today().isoformat()),
         ).fetchall()
     serie = [(l["date"], l["prix_moyen"]) for l in reversed(lignes)]
     if len(serie) < 2:

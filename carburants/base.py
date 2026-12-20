@@ -4,6 +4,7 @@ SQLite stocke toute la base dans un unique fichier (donnees/carburants.sqlite).
 Aucun serveur à installer, et la sauvegarde consiste à copier ce fichier —
 ce qui est exactement ce qu'on veut sur un NAS.
 """
+import datetime as dt
 import sqlite3
 from contextlib import contextmanager
 
@@ -21,6 +22,23 @@ CREATE TABLE IF NOT EXISTS prix_national (
     prix_mini   REAL,
     prix_maxi   REAL,
     nb_stations INTEGER NOT NULL,
+    PRIMARY KEY (date, carburant)
+);
+
+-- Diffusion des mouvements de prix entre stations, un enregistrement par jour.
+-- Combien de stations ont monté ou baissé leur prix la veille, et sur sept
+-- jours. Les stations répercutent une hausse les unes après les autres : quand
+-- une partie seulement a bougé, les autres vont suivre. C'est la seule donnée
+-- fraîche dont dispose le modèle, les cours du pétrole n'étant publiés qu'une
+-- fois par semaine.
+CREATE TABLE IF NOT EXISTS diffusion (
+    date        TEXT    NOT NULL,
+    carburant   TEXT    NOT NULL,
+    nb_stations INTEGER NOT NULL,
+    hausses_1j  INTEGER NOT NULL,
+    baisses_1j  INTEGER NOT NULL,
+    hausses_7j  INTEGER NOT NULL,
+    baisses_7j  INTEGER NOT NULL,
     PRIMARY KEY (date, carburant)
 );
 
@@ -232,17 +250,47 @@ def enregistrer_marche(lignes):
         return cx.total_changes
 
 
-def annees_deja_importees():
-    """Renvoie les années pour lesquelles on a déjà des moyennes nationales.
+def enregistrer_diffusion(lignes):
+    """Insère ou met à jour la diffusion quotidienne des mouvements de prix.
 
-    Sert à ne pas retélécharger 26 Mo d'archive pour rien.
+    « lignes » est une liste de tuples (date, carburant, nb_stations,
+    hausses_1j, baisses_1j, hausses_7j, baisses_7j).
+    """
+    with connexion() as cx:
+        cx.executemany(
+            """INSERT INTO diffusion
+                   (date, carburant, nb_stations, hausses_1j, baisses_1j,
+                    hausses_7j, baisses_7j)
+               VALUES (?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(date, carburant) DO UPDATE SET
+                   nb_stations = excluded.nb_stations,
+                   hausses_1j  = excluded.hausses_1j,
+                   baisses_1j  = excluded.baisses_1j,
+                   hausses_7j  = excluded.hausses_7j,
+                   baisses_7j  = excluded.baisses_7j""",
+            lignes,
+        )
+
+
+def annees_deja_importees():
+    """Renvoie les années complètement tirées de leur archive.
+
+    Une année compte comme importée quand elle a à la fois ses moyennes
+    nationales et sa diffusion entre stations : une base remplie avant
+    l'arrivée de la diffusion verra ainsi ses années anciennes relues une fois,
+    sans rien retélécharger si les archives sont encore dans le cache.
     """
     with connexion() as cx:
         lignes = cx.execute(
             """SELECT substr(date, 1, 4) AS annee, COUNT(*) AS n
                FROM prix_national GROUP BY annee ORDER BY annee"""
         ).fetchall()
-    return {int(l["annee"]): l["n"] for l in lignes}
+        avec_diffusion = {
+            l["annee"] for l in cx.execute(
+                "SELECT DISTINCT substr(date, 1, 4) AS annee FROM diffusion"
+            )
+        }
+    return {int(l["annee"]): l["n"] for l in lignes if l["annee"] in avec_diffusion}
 
 
 # --- Journal des prévisions ------------------------------------------------
@@ -276,6 +324,10 @@ def evaluer_previsions(journal=None):
     Une prévision n'est jugée que sur le sens annoncé, seul engagement pris —
     et seulement si le prix a bougé d'au moins un demi-centime, en deçà duquel
     parler de hausse ou de baisse n'a pas de sens.
+
+    Le jour même n'est jamais pris pour juge : à l'heure de la collecte,
+    l'archive n'en contient presque aucun relevé, et sa moyenne n'est que celle
+    de la veille recopiée. On attend le lendemain.
     """
     with connexion() as cx:
         lignes = cx.execute(
@@ -283,7 +335,8 @@ def evaluer_previsions(journal=None):
                FROM prevision p
                JOIN prix_national n
                  ON n.date = p.date_cible AND n.carburant = p.carburant
-               WHERE p.prix_reel IS NULL"""
+               WHERE p.prix_reel IS NULL AND p.date_cible < ?""",
+            (dt.date.today().isoformat(),),
         ).fetchall()
 
         jugements = []

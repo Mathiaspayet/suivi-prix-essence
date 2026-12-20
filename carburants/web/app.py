@@ -20,6 +20,7 @@ from starlette.requests import Request
 from carburants import base, config, reglages, variations
 from carburants.modele import entrainement
 from carburants.sources import stations
+from carburants.trajet import itineraire, optimisation, plan
 
 DOSSIER_WEB = config.RACINE / "carburants" / "web"
 
@@ -115,6 +116,14 @@ def tableau_de_bord(request: Request):
     )
 
 
+@application.get("/trajet", response_class=HTMLResponse)
+def page_trajet(request: Request):
+    """Préparer un trajet : où s'arrêter, et combien mettre."""
+    return gabarits.TemplateResponse(
+        request, "trajet.html", {"carburants": config.CARBURANTS}
+    )
+
+
 @application.get("/api/previsions")
 def api_previsions(carburant: str = Query("Gazole")):
     """Prévisions pour les trois horizons d'un carburant."""
@@ -151,7 +160,9 @@ def api_historique(carburant: str = Query("Gazole"), jours: int = Query(365)):
 
     from carburants.modele import caracteristiques
 
-    tableau = caracteristiques.charger_series(carburant)
+    # Les cours à leur date réelle, et non tels que le modèle les a connus :
+    # c'est le décalage entre baril et pompe que ce graphique doit montrer.
+    tableau = caracteristiques.charger_series(carburant, pour_le_modele=False)
     brut_avec_tva = tableau["brent_eur_l"] * config.TAUX_TVA
     # Moyenne glissante de l'écart : taxes et marges dérivent lentement, on
     # les laisse dériver. Ce qui reste est le décalage de court terme.
@@ -358,6 +369,127 @@ def api_reglages():
         "rayon_km": reglages.lire_entier("rayon_par_defaut_km", 30),
         "carburants": config.CARBURANTS,
     }
+
+
+# --- Trajets ----------------------------------------------------------------
+
+@application.get("/api/lieux")
+def api_lieux(q: str = Query("")):
+    """Communes et adresses correspondant au texte saisi (service de l'IGN)."""
+    try:
+        return {"lieux": itineraire.chercher_lieu(q)}
+    except itineraire.ServiceIndisponible as erreur:
+        raise HTTPException(503, str(erreur))
+
+
+def _reglages_trajet():
+    valeurs = {cle: reglages.lire(cle) for cle in reglages.REGLAGES_TRAJET}
+    nombres = {cle: reglages.lire_decimal(cle) for cle in reglages.REGLAGES_TRAJET
+               if cle != "vehicule_carburant"}
+    valeurs.update(nombres)
+    return valeurs
+
+
+@application.get("/api/vehicule")
+def api_vehicule():
+    """Réglages de la voiture, et lieu de départ proposé d'emblée."""
+    valeurs = _reglages_trajet()
+    valeurs["carburants"] = config.CARBURANTS
+    commune = reglages.lire("commune_par_defaut")
+    depart = None
+    proposees = stations.chercher_commune(commune)
+    if proposees:
+        p = proposees[0]
+        depart = {"nom": p["ville"], "precision": p["code_postal"],
+                  "lat": p["lat"], "lon": p["lon"]}
+    valeurs["depart"] = depart
+    return valeurs
+
+
+@application.post("/api/vehicule")
+def api_enregistrer_vehicule(valeurs: dict = Body(...)):
+    """Enregistre les réglages de la voiture. Seules ces clés sont acceptées."""
+    a_ecrire = {}
+    for cle, valeur in valeurs.items():
+        if cle not in reglages.REGLAGES_TRAJET:
+            continue
+        if cle == "vehicule_carburant":
+            if valeur not in config.CARBURANTS:
+                raise HTTPException(400, f"Carburant inconnu : {valeur}")
+            a_ecrire[cle] = valeur
+            continue
+        try:
+            nombre = float(str(valeur).replace(",", "."))
+        except (TypeError, ValueError):
+            raise HTTPException(400, f"Valeur non numérique pour {cle}.")
+        if not 0 <= nombre <= 500:
+            raise HTTPException(400, f"Valeur hors limites pour {cle}.")
+        a_ecrire[cle] = f"{nombre:g}"
+    reglages.ecrire(a_ecrire)
+    return {"ok": True, "reglages": _reglages_trajet()}
+
+
+def _lieu(donnee, nom_champ):
+    try:
+        lieu = {"nom": str(donnee.get("nom") or ""), "lat": float(donnee["lat"]),
+                "lon": float(donnee["lon"])}
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise HTTPException(400, f"Lieu de {nom_champ} manquant ou invalide.")
+    if not (41 <= lieu["lat"] <= 51.5 and -5.5 <= lieu["lon"] <= 10):
+        raise HTTPException(400, f"Le lieu de {nom_champ} doit être en France métropolitaine.")
+    return lieu
+
+
+@application.post("/api/trajet")
+def api_trajet(demande: dict = Body(...)):
+    """Calcule le plan de ravitaillement d'un trajet.
+
+    Les réglages de la voiture absents de la demande sont pris dans la page
+    Réglages : la page peut n'envoyer que ce qu'on a modifié.
+    """
+    defaut = _reglages_trajet()
+
+    def nombre(cle, cle_reglage=None):
+        valeur = demande.get(cle)
+        if valeur is None or valeur == "":
+            return float(defaut[cle_reglage]) if cle_reglage else None
+        try:
+            return float(str(valeur).replace(",", "."))
+        except (TypeError, ValueError):
+            raise HTTPException(400, f"Valeur non numérique pour {cle}.")
+
+    vehicule = {
+        "reservoir_l": nombre("reservoir_l", "vehicule_reservoir_l"),
+        "reserve_l": nombre("reserve_l", "vehicule_reserve_l"),
+        "conso_route": nombre("conso_route", "vehicule_conso_route"),
+        "conso_voie_rapide": nombre("conso_voie_rapide", "vehicule_conso_voie_rapide"),
+        "niveau_depart_l": nombre("niveau_depart_l"),
+    }
+    if vehicule["niveau_depart_l"] is None:
+        raise HTTPException(400, "Indiquez ce qu'il y a dans le réservoir au départ.")
+    try:
+        return plan.planifier(
+            _lieu(demande.get("depart"), "départ"),
+            _lieu(demande.get("arrivee"), "destination"),
+            demande.get("carburant") or defaut["vehicule_carburant"],
+            vehicule,
+            aller_retour=bool(demande.get("aller_retour")),
+            km_sur_place=nombre("km_sur_place") or 0.0,
+            valeur_fin=nombre("valeur_fin"),
+            cout_arret=nombre("cout_arret", "trajet_cout_arret"),
+            valeur_temps_h=nombre("valeur_temps_h", "trajet_valeur_temps_h"),
+            detour_max_km=nombre("detour_max_km", "trajet_detour_max_km"),
+            eviter_autoroutes=bool(demande.get("eviter_autoroutes")),
+        )
+    except plan.ParametresInvalides as erreur:
+        raise HTTPException(400, str(erreur))
+    except optimisation.TrajetImpossible:
+        raise HTTPException(422, (
+            "Impossible d'arriver sans entamer la réserve : aucune station accessible "
+            "ne se trouve assez tôt sur le trajet. Essayez un détour accepté plus grand, "
+            "une réserve plus faible, ou partez avec davantage dans le réservoir."))
+    except itineraire.ServiceIndisponible as erreur:
+        raise HTTPException(503, str(erreur))
 
 
 # --- Configuration ---------------------------------------------------------
