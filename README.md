@@ -527,13 +527,25 @@ page (`/trajet`). On y indique le départ et la destination, ce qu'il y a dans
 le réservoir, et si l'on fait l'aller-retour (avec, au besoin, les kilomètres
 roulés sur place). L'outil répond en une phrase — par exemple « Inutile de
 passer à la pompe avant de partir ; au km 105 de l'aller, faites le plein chez
-la station de Gradignan (1,778 €) » — puis détaille :
+la station de Gradignan (1,778 €). Vous économisez 4,21 € par rapport à votre
+habitude (plein avant de partir) » — puis détaille :
 
-- les **arrêts** conseillés, avec la quantité à mettre et le prix payé ;
+- **les options**, en cartes à comparer d'un coup d'œil, de la plus rapide à
+  la plus économique : pour chacune, l'**économie** par rapport à votre
+  habitude, le **nombre d'arrêts** et le **détour en kilomètres et en
+  minutes**. Exemple réel, Mimizan → Paris avec 24 L au départ :
+
+  | Option | Économie | Arrêts | Détour |
+  |---|---|---|---|
+  | Votre habitude : plein avant de partir | référence | 1 | 4,2 km, 10 min |
+  | Le plus rapide (Labouheyre) | 0,50 € | 1 | aucun |
+  | **Conseillé** (Gradignan) | **4,21 €** | 1 | 1,3 km, 6 min |
+  | Le plus économique (Gradignan puis Noyant-de-Touraine) | 5,23 € | 2 | 3,6 km, 9 min |
+
+  Toucher une option l'affiche en détail ;
+- les **arrêts** de l'option choisie, avec la quantité à mettre et le prix payé ;
 - une **carte** du trajet, chaque station du chemin marquée de son prix ;
-- le **niveau du réservoir** kilomètre par kilomètre, réserve comprise ;
-- ce que le plan fait **gagner** par rapport à deux habitudes : « plein avant
-  de partir » et « plein quand la jauge passe sous le quart ».
+- le **niveau du réservoir** kilomètre par kilomètre, réserve comprise.
 
 ### Ce qu'il calcule, et comment
 
@@ -548,7 +560,8 @@ la station de Gradignan (1,778 €) » — puis détaille :
 3. **Le détour** de chaque station est d'abord estimé, puis, pour les stations
    que le plan retient, **mesuré pour de bon** par un second calcul
    d'itinéraire (aller à la station, puis reprendre la route). Le plan est
-   recalculé tant qu'une mesure change la donne.
+   recalculé tant qu'une mesure change la donne (quarante mesures au plus, le
+   plan conseillé d'abord). Un détour resté estimé est marqué « ≈ ».
 4. **Les prix** sont ceux du jour, demandés en direct au fichier officiel ; une
    station en rupture, ou dont le prix n'a pas été mis à jour depuis un mois,
    est écartée.
@@ -560,6 +573,26 @@ la station de Gradignan (1,778 €) » — puis détaille :
    partir avec moins d'essence n'est une économie que si on la rachète moins
    cher ailleurs.
 6. **La réserve** n'est jamais entamée, ni en route ni à l'arrivée.
+7. **Les options** viennent du même calcul, refait en comptant le temps
+   autrement : de 0,50 € l'arrêt et 4 € de l'heure (chaque centime compte) à
+   40 € l'arrêt et 300 € de l'heure (on est pressé). Le temps d'une option,
+   ce sont ses minutes de détour plus cinq minutes par arrêt. Une option qui
+   prend plus de temps n'est montrée que si elle rapporte au moins 30 centimes
+   de plus qu'une option plus rapide ; quatre au plus.
+8. **Votre habitude** sert de référence : le plein à la station la moins chère
+   des cinq premiers kilomètres, puis le plein sur la route quand la jauge
+   passe sous le quart, sauf si l'on peut finir le trajet sans entamer la
+   réserve. Sans station près du départ, c'est le plein au fil de la route
+   quand la jauge passe sous le quart. **L'économie compte ce qui reste dans
+   le réservoir à l'arrivée**, au prix où l'on referait le plein sur place :
+   payer moins à la pompe mais arriver plus vide n'est pas une économie.
+9. **Tous les plans sont recomptés au litre près**, avec la même comptabilité
+   (un plein se paie au centilitre près ; le calcul optimal, lui, travaille au
+   dixième de litre). Le **plan conseillé** est alors celui qui coûte le moins
+   selon vos réglages, argent et temps confondus — ce peut être votre habitude
+   elle-même : la page le dit (« C'est exactement votre habitude »). Sans
+   habitude possible, les économies sont comptées par rapport au plan
+   conseillé.
 
 C'est ce qui permet de répondre à des questions comme « faut-il faire le plein
 avant de partir, ou plutôt sur place ? » ou « vaut-il mieux mettre vingt litres

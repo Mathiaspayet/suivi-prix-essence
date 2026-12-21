@@ -8,6 +8,7 @@ vers le nord, l'est est à droite.
 from tests import verifier_isolement
 
 import datetime as dt
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -15,7 +16,7 @@ import httpx
 import numpy as np
 
 from carburants import base
-from carburants.trajet import couloir, itineraire, plan
+from carburants.trajet import couloir, itineraire, optimisation, plan
 
 
 def setUpModule():
@@ -202,16 +203,514 @@ class AssemblageDuPlan(unittest.TestCase):
         arrets = [(a["id"], a["sens"]) for a in r["plan"]["arrets"]]
         self.assertIn(("4", "retour"), arrets)
 
-    def test_comparaisons_jamais_meilleures_que_l_optimum(self):
-        r = self._planifier(aller_retour=True, niveau=10.0)
-        for c in r["comparaisons"]:
-            self.assertGreaterEqual(c["gain"], -0.01, c["nom"])
+    def test_options_et_habitude(self):
+        for reglages in (dict(), dict(aller_retour=True, niveau=10.0),
+                         dict(aller_retour=True, niveau=40.0, valeur_fin=1.90, cout_arret=0.0)):
+            with self.subTest(**reglages):
+                r = self._planifier(**reglages)
+                # La référence est l'habitude de faire le plein avant de partir,
+                # à Alpha, la seule station des cinq premiers kilomètres.
+                ref = r["reference"]
+                self.assertEqual(ref["nom"], "Plein avant de partir")
+                self.assertEqual(ref["arrets"][0]["id"], "1")
+                self.assertIsNone(ref["economie"])
+                # Une seule option conseillée : celle du plan principal.
+                conseillees = [o for o in r["options"] if "conseillee" in o["etiquettes"]]
+                self.assertEqual(len(conseillees), 1)
+                conseillee = conseillees[0]
+                self.assertEqual(conseillee["arrets"], r["plan"]["arrets"])
+                self.assertEqual(conseillee["conseil"], r["conseil"])
+                # Aucune option, ni l'habitude, ne fait mieux que le plan conseillé
+                # selon les réglages (argent et temps confondus) : tous sont
+                # recomptés au litre près, et la conseillée est la moins coûteuse.
+                for o in r["options"] + [ref]:
+                    self.assertGreaterEqual(o["cout_avec_temps"], conseillee["cout_avec_temps"])
+                    # L'économie est la différence de carburant avec l'habitude.
+                    if o is not ref:
+                        self.assertAlmostEqual(
+                            o["economie"], ref["cout_carburant"] - o["cout_carburant"], places=2)
+                # De la plus rapide à la plus économique : minutes de détour,
+                # plus cinq minutes par arrêt.
+                ordre = [o["duree_min"] for o in r["options"]]
+                self.assertEqual(ordre, sorted(ordre))
+                for o in r["options"]:
+                    self.assertEqual(o["duree_min"],
+                                     round(o["detour_min"] + 1e-9) + 5 * o["nb_arrets"])
+                self.assertLessEqual(len(r["options"]), plan.OPTIONS_MAX)
+
+    def test_reservoir_plein_pas_d_arret_fictif(self):
+        # Réservoir plein au départ : l'habitude ne va pas mettre 0,0 L chez
+        # Alpha, et la page ne compte ni arrêt ni détour pour elle.
+        r = self._planifier(niveau=50.0)
+        self.assertEqual(r["reference"]["arrets"], [])
+        self.assertEqual(r["reference"]["detour_km"], 0.0)
 
     def test_parametres_absurdes(self):
         with self.assertRaises(plan.ParametresInvalides):
             self._planifier(niveau=80.0)
         with self.assertRaises(plan.ParametresInvalides):
             self._planifier(detour_max_km=100)
+
+
+def station_essai(nom, consomme_avant, prix, detour_km=0.0, detour_min=0.0, mesure=True):
+    """Une station vue par le calcul, avec 5 L/100 km sur les détours."""
+    infos = {"id": nom, "sens": 0, "km": consomme_avant * 20, "detour_km": detour_km,
+             "detour_min": detour_min if mesure else None, "detour_exact": mesure}
+    return optimisation.Station(consomme_avant, prix, detour_km * 5 / 100, infos)
+
+
+def option_essai(nb_arrets, minutes, carburant, nom):
+    """Une option toute faite : nb_arrets arrêts, minutes de détour, euros de carburant.
+
+    Le coût avec le temps suit les réglages par défaut : 2 € par arrêt,
+    15 € de l'heure de détour (un quart d'euro la minute).
+    """
+    arrets = [optimisation.Arret(optimisation.Station(k, 1.8, infos={"id": f"{nom}{k}", "sens": 0}),
+                                 10.0, 5.0, 15.0, False) for k in range(nb_arrets)]
+    p = optimisation.Plan(arrets, 10.0, 0.0, 0.0, 0.0, 0.0)
+    return plan._Option(p, nb_arrets, 0.0, minutes, False, carburant,
+                        carburant + 2 * nb_arrets + minutes / 4)
+
+
+class _ConsoEssai:
+    """Une consommation régulière : litres = km × L/100 / 100."""
+    def __init__(self, total_km, l100):
+        self.total_km, self.conso_route, self.l100, self.departs_km = total_km, l100, l100, [0.0]
+
+    @property
+    def total_litres(self):
+        return self.total_km * self.l100 / 100
+
+    def a(self, km):
+        return min(km, self.total_km) * self.l100 / 100
+
+
+def planifier_essai(candidats, total_km, niveau_depart, valeur_fin, l100=6.0, mesures=None,
+                    **reglages):
+    """planifier() sur des stations toutes faites.
+
+    Les détours donnés sont mesurés, sauf pour les stations de « mesures » :
+    leur détour donné n'est qu'une estimation, et la mesure sur la route
+    renvoie mesures[id] — (km, minutes), ou None si le service ne répond pas.
+    Renvoie la réponse, et la liste des stations mesurées, dans l'ordre.
+    """
+    mesures = mesures or {}
+    conso = _ConsoEssai(total_km, l100)
+    trace = SimpleNamespace(duree_min=60, km_sur_voie_rapide=lambda: 0.0, simplifie=lambda: [])
+    stations = [{"id": ident, "sens": 0, "km": km, "km_sens": km, "prix": prix,
+                 "detour_km": detour_km,
+                 "detour_min": None if ident in mesures else detour_min,
+                 "detour_exact": ident not in mesures,
+                 "latitude": 44.0, "longitude": -1.0, "sur_autoroute": 0, "ville": ville,
+                 "enseigne": "Station", "adresse": "", "ecart_km": detour_km / 2,
+                 "voie_rapide": False}
+                for ident, ville, km, prix, detour_km, detour_min in candidats]
+    vehicule = dict(reservoir_l=50, reserve_l=5, conso_route=l100, conso_voie_rapide=l100,
+                    niveau_depart_l=niveau_depart)
+    mesurees = []
+
+    def mesurer(itineraires, candidat):
+        mesurees.append(candidat["id"])
+        return mesures[candidat["id"]]
+
+    with mock.patch.object(itineraire, "calculer", return_value=trace), \
+         mock.patch.object(plan, "Consommation", return_value=conso), \
+         mock.patch.object(plan, "_stations_de_la_zone", return_value=([], "2026-12-01")), \
+         mock.patch.object(plan, "_candidats", return_value=stations), \
+         mock.patch.object(plan, "_essayer_mesure", side_effect=mesurer):
+        r = plan.planifier({"nom": "Départ", "lat": 44.0, "lon": -1.0},
+                           {"nom": "Arrivée", "lat": 45.0, "lon": -1.0}, "Gazole", vehicule,
+                           valeur_fin=valeur_fin, prix_direct=False, **reglages)
+    return (r, mesurees) if mesures else r
+
+
+class OptionsDeBoutEnBout(unittest.TestCase):
+    """Les cas relevés à la relecture, rejoués par planifier()."""
+
+    def test_meme_plan_que_l_habitude_meme_prix(self):
+        # Le cas chiffré dans test_rejouer_compte_comme_les_habitudes : une
+        # seule station, au km 2,6 ; plan conseillé et habitude y font le même
+        # plein. La page ne doit annoncer ni économie ni surcoût.
+        r = planifier_essai([("A", "Départville", 2.6, 1.719, 3.0, 4.0)], 362.7, 15.5, 1.781)
+        conseillee = r["options"][0]
+        self.assertEqual([a["litres"] for a in conseillee["arrets"]],
+                         [a["litres"] for a in r["reference"]["arrets"]])
+        self.assertEqual(conseillee["economie"], 0.0)
+        self.assertTrue(r["conseil"].endswith(
+            "C'est exactement votre habitude (plein avant de partir)."))
+
+    def test_habitude_sous_la_reserve_pas_de_reference(self):
+        # 8 L au départ, 55 km à 6 L/100 (3,3 L), réserve 5 L. Aucune station
+        # près du départ ; la seule est à 3 km de détour, trop loin pour
+        # « au fil de la route », qui arriverait avec 4,7 L, sous la réserve.
+        # Pas de référence, plutôt qu'une comparaison faussée.
+        r = planifier_essai([("B", "Milieuville", 20.0, 1.95, 3.0, 4.0)], 55.0, 8.0, 1.70)
+        self.assertIsNone(r["reference"])
+        self.assertEqual(r["economies_sur"], "conseillee")
+        self.assertEqual(len(r["options"]), 1)
+        self.assertIsNone(r["options"][0]["economie"])
+        self.assertEqual([a["id"] for a in r["options"][0]["arrets"]], ["B"])
+
+    def test_sans_habitude_economies_sur_le_plan_conseille(self):
+        # Pas de station dans les cinq premiers kilomètres, ni sur la route
+        # même (à moins d'un kilomètre) : pas d'habitude. 25 L au départ,
+        # 600 km à 6 L/100 (36 L), réserve 5 L, restant compté 1,70 €. On
+        # passe par C (km 100, 1,80 €, 1,5 km et 2 min de détour) ou par E
+        # (km 300, 1,60 €, 12 km et 15 min). E fait gagner sur le carburant,
+        # C sur le temps : l'économie de l'une se compte sur l'autre, le plan
+        # conseillé.
+        r = planifier_essai([("C", "Rapideville", 100.0, 1.80, 1.5, 2.0),
+                             ("E", "Econoville", 300.0, 1.60, 12.0, 15.0)],
+                            600.0, 25.0, 1.70, cout_arret=2.0, valeur_temps_h=60.0)
+        self.assertIsNone(r["reference"])
+        conseillee = next(o for o in r["options"] if "conseillee" in o["etiquettes"])
+        autre = next(o for o in r["options"] if o is not conseillee)
+        self.assertIsNone(conseillee["economie"])
+        self.assertAlmostEqual(autre["economie"],
+                               conseillee["cout_carburant"] - autre["cout_carburant"], places=2)
+        self.assertIn("par rapport au plan conseillé", autre["conseil"])
+        # La plus économique l'est vraiment : son économie est positive.
+        econome = next(o for o in r["options"] if "economique" in o["etiquettes"])
+        self.assertTrue(econome is conseillee or econome["economie"] > 0)
+
+    def test_le_plan_conseille_est_affine_jusqu_au_bout(self):
+        # Douze stations S1…S12, de plus en plus chères (1,700 € à 1,810 €),
+        # que l'estimation place à 0,5 km de la route : la mesure les trouve à
+        # 8 km (16 min), au-delà des 5 km acceptés. Chaque tour de calcul en
+        # choisit une, la mesure l'élimine, et le tour suivant passe à la
+        # suivante : il faut treize tours. Le plan conseillé doit aller au
+        # bout — T, sur la route (1,850 €) — et non s'arrêter après huit tours
+        # sur une station dont le détour n'est qu'estimé.
+        candidats = [(f"S{k}", f"Ville{k}", 20.0 + 5 * k, round(1.69 + 0.01 * k, 3), 0.5, 0.0)
+                     for k in range(1, 13)]
+        candidats.append(("T", "Routeville", 3.0, 1.85, 0.0, 0.0))
+        mesures = {f"S{k}": (8.0, 16.0) for k in range(1, 13)}
+        r, mesurees = planifier_essai(candidats, 300.0, 10.0, 1.90, mesures=mesures)
+        self.assertEqual(sorted(mesurees), sorted(mesures))  # chacune une fois
+        self.assertEqual([a["id"] for a in r["plan"]["arrets"]], ["T"])
+        for o in r["options"]:
+            self.assertTrue(all(a["detour_mesure"] for a in o["arrets"]))
+        stations = {s["id"]: s for s in r["stations"]}
+        self.assertNotIn("S1", stations)  # mesurée à 8 km : hors du détour accepté
+        self.assertTrue(stations["T"]["detour_mesure"])
+
+    def test_detour_non_mesure_marque_partout(self):
+        # U (km 50, 1,60 €) est retenue, mais le service ne répond pas : son
+        # détour reste l'estimation, 0,8 km. Carte d'option, arrêts et liste
+        # des stations le disent tous estimé (« ≈ » sur la page).
+        r, mesurees = planifier_essai([("U", "Inconnueville", 50.0, 1.60, 0.8, 0.0)],
+                                      300.0, 10.0, 1.90, mesures={"U": None})
+        self.assertEqual(mesurees, ["U"])
+        conseillee = next(o for o in r["options"] if "conseillee" in o["etiquettes"])
+        self.assertEqual([a["id"] for a in conseillee["arrets"]], ["U"])
+        self.assertTrue(conseillee["detour_estime"])
+        self.assertFalse(conseillee["arrets"][0]["detour_mesure"])
+        self.assertFalse(r["stations"][0]["detour_mesure"])
+        self.assertIn("Certains détours n'ont pu être mesurés", " ".join(r["avertissements"]))
+
+    def test_reglages_a_zero_pas_d_arret_d_arrondi(self):
+        # Cas relevé à la relecture : 300 km à 6 L/100 (18 L), 10 L au départ,
+        # restant compté 1,85 €. A au km 1 (1,80 €, sur la route), B au km 4
+        # (1,80 €, 0,6 km et 1,3 min de détour). Avec 0 € par arrêt et 0 € de
+        # l'heure, le calcul au dixième de litre conseillait de mettre 37 L
+        # chez A puis de finir le plein chez B : un arrêt de plus, pour un
+        # centime gagné sur le papier, perdu une fois recompté au litre près.
+        r = planifier_essai([("A", "Départville", 1.0, 1.80, 0.0, 0.0),
+                             ("B", "Prèsville", 4.0, 1.80, 0.6, 1.3)],
+                            300.0, 10.0, 1.85, cout_arret=0.0, valeur_temps_h=0.0)
+        conseillee = next(o for o in r["options"] if "conseillee" in o["etiquettes"])
+        self.assertEqual(conseillee["nb_arrets"], 1)
+        for o in r["options"] + [r["reference"]]:
+            self.assertGreaterEqual(o["cout_avec_temps"], conseillee["cout_avec_temps"])
+
+
+class OptionsALaMain(unittest.TestCase):
+    """Habitude, chiffrage et choix des options, sur des cas calculés à la main."""
+
+    VEHICULE = dict(reservoir_l=50, reserve_l=5, niveau_depart_l=10.0)
+
+    def stations(self):
+        # A, au départ (après 0,1 L), 1,90 €/L, 4 km de détour (0,2 L), 6 min
+        # mesurées ; B sur la route, après 39 L, 1,80 €/L.
+        return [station_essai("A", 0.1, 1.90, detour_km=4.0, detour_min=6.0),
+                station_essai("B", 39.0, 1.80)]
+
+    def test_habitude_pas_de_plein_si_l_on_peut_finir(self):
+        # Trajet de 42 L. Plein chez A : on y arrive avec 10 − 0,1 = 9,9 L sur
+        # la route, 9,8 L à la pompe (moitié du détour), on met 40,2 L
+        # (76,38 €) et l'on retrouve la route avec 49,9 L. En B : 49,9 − 38,9
+        # = 11,0 L, sous le quart (12,5 L), mais il reste 3 L de trajet :
+        # 11 − 3 = 8 L ≥ 5 L de réserve. Pas d'arrêt. Arrivée avec 8,0 L.
+        habitude = plan._habitude(self.stations(), SimpleNamespace(total_litres=42.0),
+                                  self.VEHICULE, 1.80, 2.0, True)
+        self.assertEqual([a.station.infos["id"] for a in habitude.arrets], ["A"])
+        self.assertEqual(habitude.arrets[0].litres, 40.2)
+        self.assertAlmostEqual(habitude.depense, 76.38, places=2)
+        self.assertEqual(habitude.niveau_final, 8.0)
+
+    def test_habitude_plein_quand_il_le_faut(self):
+        # Trajet de 47 L : en B, 11 − 8 = 3 L < 5 L. On y fait le plein :
+        # 39 L à 1,80 = 70,20 €. Total 76,38 + 70,20 = 146,58 €, arrivée avec
+        # 50 − 8 = 42 L.
+        habitude = plan._habitude(self.stations(), SimpleNamespace(total_litres=47.0),
+                                  self.VEHICULE, 1.80, 2.0, True)
+        self.assertEqual([a.station.infos["id"] for a in habitude.arrets], ["A", "B"])
+        self.assertAlmostEqual(habitude.depense, 146.58, places=2)
+        self.assertEqual(habitude.niveau_final, 42.0)
+
+    def test_chiffrer(self):
+        # Le plan du trajet de 42 L : 76,38 € payés, 10 L au départ, 8 L à
+        # l'arrivée. Carburant : 76,38 + (10 − 8) × 1,80 = 79,98 €.
+        # Avec le temps : 79,98 + 2 € d'arrêt + 6 min × 15 €/h = 83,48 €.
+        habitude = plan._habitude(self.stations(), SimpleNamespace(total_litres=42.0),
+                                  self.VEHICULE, 1.80, 2.0, True)
+        o = plan._chiffrer(habitude, 10.0, 1.80, 2.0, 15.0)
+        self.assertEqual((o.nb_arrets, o.detour_km, o.detour_min, o.detour_estime), (1, 4.0, 6.0, False))
+        self.assertAlmostEqual(o.cout_carburant, 79.98, places=2)
+        self.assertAlmostEqual(o.cout_avec_temps, 83.48, places=2)
+
+    def test_chiffrer_detour_non_mesure(self):
+        # 1,2 km non mesuré : estimé à 60 km/h, soit 1,2 min, et signalé.
+        s = station_essai("C", 1.0, 1.80, detour_km=1.2, mesure=False)
+        p = optimisation.simuler([(s, 20.0)], 5.0, 10.0, 50.0, 1.80)
+        o = plan._chiffrer(p, 10.0, 1.80, 2.0, 15.0)
+        self.assertEqual((o.detour_min, o.detour_estime), (1.2, True))
+
+    def test_choix_des_options(self):
+        conseillee = option_essai(1, 2.0, 80.00, "C")
+        rapide = option_essai(0, 0.0, 81.00, "R")          # plus rapide, plus chère : gardée
+        lente_peu_utile = option_essai(2, 6.0, 79.80, "L")  # 0,20 € de mieux que C : écartée
+        econome = option_essai(2, 8.0, 79.40, "E")          # 0,60 € de mieux que C : gardée
+        doublon = option_essai(1, 2.0, 80.00, "C")          # mêmes arrêts que C : écarté
+        meme_temps = option_essai(1, 2.3, 80.10, "T")       # même temps que C, plus chère : écartée
+        gardees = plan._choisir_options(
+            [conseillee, rapide, lente_peu_utile, econome, doublon, meme_temps], conseillee)
+        self.assertEqual(gardees, [rapide, conseillee, econome])
+        self.assertEqual([plan._etiquettes(o, gardees, conseillee, None) for o in gardees],
+                         [["rapide"], ["conseillee"], ["economique"]])
+
+    def test_l_habitude_ecarte_les_options_sans_interet(self):
+        # X (2 arrêts, 4 min, 78,60 €) rapporte 0,40 € de plus que la
+        # conseillée (1 arrêt, 1 min, 79,00 €) : elle seule ne l'écarterait
+        # pas. Mais l'habitude (1 arrêt, 3 min, 78,50 €) est plus rapide et
+        # moins chère : X n'a aucun intérêt.
+        conseillee = option_essai(1, 1.0, 79.00, "C")
+        x = option_essai(2, 4.0, 78.60, "X")
+        self.assertEqual(plan._choisir_options([conseillee, x], conseillee), [conseillee, x])
+        habitude = option_essai(1, 3.0, 78.50, "H")
+        self.assertEqual(plan._choisir_options([conseillee, x], conseillee, habitude), [conseillee])
+        # À temps égal, une option plus chère que l'habitude est écartée.
+        meme_temps = option_essai(1, 3.2, 78.70, "T")
+        self.assertEqual(plan._choisir_options([conseillee, meme_temps], conseillee, habitude),
+                         [conseillee])
+
+    def test_pas_d_ecart_en_cascade(self):
+        # Cas relevé à la relecture : S0 (conseillée, sur la route, 31,96 €),
+        # S1 (1 min, 31,78 €), S2 (4 min, 31,56 €). S0 écarte S1 (0,18 € de
+        # mieux seulement) ; S2 rapporte 0,40 € de plus que S0 : elle reste,
+        # même si S1, écartée, ne la vaut qu'à 0,22 € près.
+        s0, s1, s2 = (option_essai(1, 0.0, 31.96, "A"), option_essai(1, 1.0, 31.78, "B"),
+                      option_essai(1, 4.0, 31.56, "C"))
+        self.assertEqual(plan._choisir_options([s0, s1, s2], s0), [s0, s2])
+        # Et pas de cycle : A, B, C à moins d'une demi-minute deux à deux ne
+        # peuvent pas s'écarter l'une l'autre jusqu'à disparaître toutes.
+        d = option_essai(2, 0.0, 9.00, "D")
+        a, b, c = (option_essai(1, 0.0, 10.25, "E"), option_essai(1, 0.4, 10.10, "F"),
+                   option_essai(1, 0.8, 10.00, "G"))
+        gardees = plan._choisir_options([d, a, b, c], d)
+        # B fait perdre le même temps que A (5 min d'arrêt, détour arrondi à
+        # 0 min) pour 0,15 € de moins : A est écartée. C (1 min) ne rapporte
+        # que 0,10 € de plus que B : écartée aussi.
+        self.assertEqual(gardees, [b, d])
+        # Une option déjà gardée n'est jamais rendue inutile par une option
+        # vue après elle : P (2 arrêts, 3,8 min, 156,08 €) et Q (2 arrêts,
+        # 4,0 min, 155,50 €) affichent le même temps ; seule Q, moins chère,
+        # est gardée, et c'est elle « la plus rapide ».
+        conseillee = option_essai(2, 10.0, 150.00, "D")
+        p, q = option_essai(2, 3.8, 156.08, "P"), option_essai(2, 4.0, 155.50, "Q")
+        gardees = plan._choisir_options([conseillee, p, q], conseillee)
+        self.assertEqual(gardees, [q, conseillee])
+        self.assertEqual(plan._etiquettes(q, gardees, conseillee, None), ["rapide"])
+
+    def test_ordre_selon_le_temps_perdu(self):
+        # Un arrêt de plus mais deux minutes de détour (2 × 5 + 2 = 12 min)
+        # passe avant un seul arrêt à 32 minutes de détour (37 min).
+        lente = option_essai(1, 32.0, 80.00, "L")
+        deux_arrets = option_essai(2, 1.9, 84.00, "D")
+        gardees = plan._choisir_options([deux_arrets, lente], deux_arrets)
+        self.assertEqual(gardees, [deux_arrets, lente])
+        self.assertEqual([plan._duree(o) for o in gardees], [12, 37])
+
+    def test_etiquette_economique_seulement_sous_l_habitude(self):
+        # La moins chère des options coûte plus que l'habitude : elle n'est
+        # pas « la plus économique ».
+        habitude = option_essai(1, 3.0, 53.85, "H")
+        rapide = option_essai(1, 0.0, 54.39, "R")
+        conseillee = option_essai(1, 1.2, 53.99, "C")
+        gardees = plan._choisir_options([conseillee, rapide], conseillee, habitude)
+        self.assertEqual(gardees, [rapide, conseillee])
+        self.assertEqual(plan._etiquettes(conseillee, gardees, conseillee, habitude), ["conseillee"])
+        self.assertEqual(plan._etiquettes(rapide, gardees, conseillee, habitude), ["rapide"])
+
+    def test_etiquette_economique_a_cinq_centimes_pile(self):
+        # 128,26 − 128,21 = 0,05 € : la carte annonce « 0,05 € d'économie »,
+        # l'étiquette doit suivre (en virgule flottante, 128,26 − 0,05 vaut
+        # 128,2099…, et la comparaison directe échouait).
+        habitude = option_essai(1, 3.0, 128.26, "H")
+        conseillee = option_essai(1, 0.0, 128.60, "C")
+        autre = option_essai(1, 2.0, 128.21, "O")
+        gardees = plan._choisir_options([conseillee, autre], conseillee, habitude)
+        self.assertEqual(gardees, [conseillee, autre])
+        self.assertEqual(plan._etiquettes(autre, gardees, conseillee, habitude), ["economique"])
+
+    def test_habitude_sous_la_reserve_refusee(self):
+        # Sans arrêt, 44 L au départ, réserve 5 L : un trajet de 40 L arrive
+        # avec 4 L, sous la réserve (refusé) ; un trajet de 30 L avec 14 L (accepté).
+        vehicule = dict(reservoir_l=50, reserve_l=5, niveau_depart_l=44.0)
+        p = optimisation.simuler([], 40.0, 44.0, 50.0, 1.80)
+        self.assertEqual(p.niveau_final, 4.0)
+        self.assertFalse(plan._respecte_la_reserve(p, vehicule))
+        p = optimisation.simuler([], 30.0, 44.0, 50.0, 1.80)
+        self.assertTrue(plan._respecte_la_reserve(p, vehicule))
+        # Parti sous la réserve, on peut arriver à la première pompe en dessous.
+        a = station_essai("A", 3.0, 1.80)
+        vehicule = dict(reservoir_l=50, reserve_l=5, niveau_depart_l=4.0)
+        p = optimisation.simuler([(a, 50.0)], 20.0, 4.0, 50.0, 1.80)
+        self.assertEqual(p.arrets[0].niveau_arrivee, 1.0)
+        self.assertTrue(plan._respecte_la_reserve(p, vehicule))
+
+    def test_rejouer_compte_comme_les_habitudes(self):
+        # Cas relevé à la relecture. Station A après 0,156 L (km 2,6 à
+        # 6 L/100), 1,719 €, 0,18 L de détour ; 15,5 L au départ ; trajet de
+        # 21,762 L ; réservoir de 50 L. Les deux façons de faire le plein chez A.
+        #
+        # Au litre près (habitude) : on arrive à la pompe avec 15,5 − 0,156 −
+        # 0,09 = 15,254 L et l'on met 34,746 L, affichés 34,7 L, payés au
+        # centilitre près : 34,746 × 1,719 = 59,73 €. On repart avec 50 − 0,09
+        # = 49,91 L et l'on arrive avec 49,91 − 21,606 = 28,304 L, soit 28,3 L.
+        # Au dixième de litre (calcul optimal) : A est au pas 2 (0,156 arrondi
+        # à 0,2 L), le détour fait 2 pas, 1 à l'aller : on arrive à la pompe au
+        # pas 155 − 2 − 1 = 152 et l'on met 500 − 152 = 348 pas, 34,8 L
+        # (59,82 €). Sans recomptage, la page annonçait 0,17 € de plus que
+        # l'habitude pour exactement le même plein.
+        s = optimisation.Station(0.156, 1.719, 0.18, {"id": "A", "sens": 0, "km": 2.6,
+                                                     "detour_km": 3.0, "detour_exact": True}, cout_fixe=1.0)
+        vehicule = dict(reservoir_l=50.0, reserve_l=5.0, niveau_depart_l=15.5)
+        optimal = optimisation.optimiser([s], 21.762, 15.5, 50.0, 5.0, 1.781, 2.0)
+        self.assertEqual((optimal.arrets[0].litres, optimal.depense), (34.8, 59.82))
+        habitude = optimisation.simuler([(s, 50.0)], 21.762, 15.5, 50.0, 1.781, 2.0)
+        self.assertEqual((habitude.arrets[0].litres, habitude.depense, habitude.niveau_final),
+                         (34.7, 59.73, 28.3))
+        rejoue = plan._rejouer(optimal, SimpleNamespace(total_litres=21.762), vehicule, 1.781, 2.0)
+        self.assertEqual((rejoue.arrets[0].litres, rejoue.depense, rejoue.niveau_final),
+                         (34.7, 59.73, 28.3))
+        # Le restant est valorisé au litre près : 28,304 × 1,781 = 50,41 €.
+        self.assertEqual(rejoue.valeur_restant, 50.41)
+
+    def test_compte_au_litre_exact(self):
+        # Cas relevé à la relecture : deux plans qui ne diffèrent que par la
+        # quantité mise à la même station S (km 0 du calcul : après 10 L, sur
+        # la route, 1,889 €). 20,04 L au départ, trajet de 30 L, restant
+        # compté 1,876 €.
+        #
+        # Plein : on arrive avec 10,04 L, on met 39,96 L (affichés 40,0 L),
+        # payés 39,96 × 1,889 = 75,48 € ; arrivée avec 50 − 20 = 30 L.
+        # Carburant : 75,48444 − 30 × 1,876 + 20,04 × 1,876 = 56,80 €.
+        # 37,9 L : payés 71,5931 € ; arrivée avec 10,04 + 37,9 − 20 = 27,94 L.
+        # Carburant : 71,5931 − 27,94 × 1,876 + 37,59504 = 56,77 €.
+        # L'écart, 2,06 L × (1,889 − 1,876) = 0,03 €, est le même prix. Compté
+        # sur les litres et le niveau affichés (40,0 L ; 27,9 L), il aurait
+        # été de 56,88 − 56,84 = 0,04 €, et l'erreur va jusqu'à 0,40 € sur un
+        # plan de plusieurs arrêts.
+        s = optimisation.Station(10.0, 1.889, 0.0, {"id": "S", "sens": 0, "km": 166.7,
+                                                   "detour_km": 0.0, "detour_exact": True})
+        plein = optimisation.simuler([(s, 50.0)], 30.0, 20.04, 50.0, 1.876)
+        partiel = optimisation.simuler([(s, 37.9)], 30.0, 20.04, 50.0, 1.876)
+        self.assertEqual((plein.arrets[0].litres, plein.depense, plein.niveau_final),
+                         (40.0, 75.48, 30.0))
+        self.assertEqual((partiel.depense, partiel.niveau_final), (71.59, 27.9))
+        a = plan._chiffrer(plein, 20.04, 1.876, 2.0, 15.0)
+        b = plan._chiffrer(partiel, 20.04, 1.876, 2.0, 15.0)
+        self.assertEqual((a.cout_carburant, b.cout_carburant), (56.80, 56.77))
+        self.assertEqual(plan._economie(b, a), 0.03)
+
+    def test_rejouer_complete_pour_garder_la_reserve(self):
+        # Le calcul au dixième de litre conseille 25,0 L chez S, au départ.
+        # Au litre exact, le trajet fait 30,06 L : on arriverait avec 10 + 25
+        # − 30,06 = 4,94 L, affichés 4,9 L, sous la réserve de 5 L. Le
+        # recomptage met 0,1 L de plus : 25,1 L, arrivée avec 5,04 L (5,0 L).
+        s = optimisation.Station(0.0, 1.80, 0.0, {"id": "S", "sens": 0, "km": 0.0,
+                                                 "detour_km": 0.0, "detour_exact": True})
+        vehicule = dict(reservoir_l=50.0, reserve_l=5.0, niveau_depart_l=10.0)
+        optimal = optimisation.Plan([optimisation.Arret(s, 25.0, 10.0, 35.0, False)],
+                                    5.0, 45.0, 2.0, 9.0, 38.0)
+        rejoue = plan._rejouer(optimal, SimpleNamespace(total_litres=30.06), vehicule, 1.80, 2.0)
+        self.assertEqual((rejoue.arrets[0].litres, rejoue.niveau_final), (25.1, 5.0))
+        self.assertTrue(plan._respecte_la_reserve(rejoue, vehicule))
+        # Un plein ne se complète pas : le plan reste tel quel.
+        plein = optimisation.Plan([optimisation.Arret(s, 40.0, 10.0, 50.0, True)],
+                                  4.9, 72.0, 2.0, 8.82, 65.18)
+        rejoue = plan._rejouer(plein, SimpleNamespace(total_litres=45.06), vehicule, 1.80, 2.0)
+        self.assertEqual((rejoue.arrets[0].litres, rejoue.niveau_final), (40.0, 4.9))
+
+    def test_plein_de_depart_pas_pour_quelques_decilitres(self):
+        # 49,9 L dans un réservoir de 50 L : l'habitude ne fait pas le détour
+        # jusqu'à A pour 0,3 L (moins de deux litres).
+        vehicule = dict(reservoir_l=50, reserve_l=5, niveau_depart_l=49.9)
+        habitude = plan._habitude(self.stations()[:1], SimpleNamespace(total_litres=20.0),
+                                  vehicule, 1.80, 2.0, True)
+        self.assertEqual(habitude.arrets, [])
+
+    def test_la_conseillee_est_toujours_gardee(self):
+        habitude = option_essai(0, 0.0, 50.00, "H")
+        conseillee = option_essai(1, 5.0, 50.10, "C")
+        self.assertEqual(plan._choisir_options([conseillee], conseillee, habitude), [conseillee])
+
+    def test_au_plus_quatre_options(self):
+        # Six options qui valent toutes la peine. On garde la conseillée (2
+        # arrêts, 10 min, 82 €), la plus rapide (90 €), la plus économique
+        # (81 €), puis la plus proche de la conseillée selon les réglages :
+        # coût avec le temps 85 + 2 = 87,00 pour (1 arrêt, 0 min), contre
+        # 84 + 2 + 1,25 = 87,25 et 83 + 4 + 1,25 = 88,25 pour les autres.
+        options = [option_essai(n, m, c, f"O{i}") for i, (n, m, c) in enumerate(
+            [(0, 0.0, 90.0), (1, 0.0, 85.0), (1, 5.0, 84.0), (2, 5.0, 83.0),
+             (2, 10.0, 82.0), (3, 10.0, 81.0)])]
+        gardees = plan._choisir_options(options, options[4])
+        self.assertEqual(gardees, [options[0], options[1], options[4], options[5]])
+        self.assertEqual(plan._etiquettes(options[5], gardees, options[4], None), ["economique"])
+
+    def test_phrases(self):
+        s = station_essai("B", 10.0, 1.80)
+        s.infos.update(ville="Milieuville", enseigne="Bêta", km_sens=200.0, km=200.0, prix=1.80)
+        p = optimisation.simuler([(s, 50.0)], 30.0, 20.0, 50.0, 1.85)
+        self.assertEqual(
+            plan._conseil(p, 1.85, economie=4.2, nom_reference="Plein avant de partir"),
+            "Inutile de passer à la pompe avant de partir ; au km 200, faites le plein chez "
+            "Bêta de Milieuville (1,800 €). Vous économisez 4,20 € par rapport à votre "
+            "habitude (plein avant de partir).")
+        self.assertTrue(plan._conseil(p, 1.85, economie=-1.5, nom_reference="Plein avant de partir",
+                                      plus_rapide=True)
+                        .endswith("C'est 1,50 € de plus que votre habitude (plein avant de "
+                                  "partir), pour gagner du temps."))
+        # Plus cher sans être plus rapide : on ne prétend pas gagner du temps.
+        self.assertTrue(plan._conseil(p, 1.85, economie=-1.5, nom_reference="Plein avant de partir")
+                        .endswith("C'est 1,50 € de plus que votre habitude (plein avant de partir)."))
+        # Moins de cinq centimes d'écart : même prix, comme sur la carte.
+        self.assertTrue(plan._conseil(p, 1.85, economie=0.04, nom_reference="Plein avant de partir")
+                        .endswith("Cela revient au même prix que votre habitude (plein avant de partir)."))
+        self.assertTrue(plan._conseil(p, 1.85, economie=0.0, nom_reference="Plein avant de partir")
+                        .endswith("Cela revient au même prix que votre habitude (plein avant de partir)."))
+        # Moins de dix litres : au dixième, comme le tableau des arrêts.
+        p = optimisation.simuler([(s, 4.8)], 30.0, 30.0, 50.0, 1.85)
+        self.assertIn("au km 200, mettez 4,8 L chez Bêta", plan._conseil(p, 1.85))
+        p = optimisation.simuler([(s, 36.5)], 30.0, 10.0, 50.0, 1.85)
+        self.assertIn("au km 200, mettez 37 L chez Bêta", plan._conseil(p, 1.85))
+        # Sans habitude, la comparaison se fait avec le plan conseillé.
+        self.assertTrue(plan._conseil(p, 1.85, economie=0.8).endswith(
+            "Vous économisez 0,80 € par rapport au plan conseillé."))
+        vide = optimisation.simuler([], 10.0, 20.0, 50.0, 1.85)
+        self.assertEqual(plan._conseil(vide, 1.85, conseille=False),
+                         "Aucun arrêt : vous avez de quoi faire le trajet.")
 
 
 if __name__ == "__main__":

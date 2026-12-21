@@ -87,16 +87,26 @@ class Station:
 
 @dataclass
 class Arret:
-    """Un arrêt du plan retenu."""
+    """Un arrêt du plan retenu.
+
+    Les quantités et niveaux sont arrondis au dixième de litre, pour
+    l'affichage. Le compte, lui, se fait sur « litres_servis » : un plein se
+    paie au centilitre près, ce que le pistolet a réellement servi.
+    """
     station: Station
-    litres: float          # quantité à mettre
+    litres: float          # quantité à mettre (au dixième)
     niveau_arrivee: float  # dans le réservoir en arrivant à la pompe
     niveau_depart: float   # en repartant de la pompe
     plein: bool            # le réservoir est-il rempli à ras ?
+    servis: float = None   # quantité exacte, si elle diffère de « litres »
+
+    @property
+    def litres_servis(self):
+        return self.litres if self.servis is None else self.servis
 
     @property
     def cout(self):
-        return self.litres * self.station.prix
+        return self.litres_servis * self.station.prix
 
     def cout_arret(self, cout_commun):
         return cout_commun + self.station.cout_fixe
@@ -242,7 +252,7 @@ def optimiser(stations, consommation_totale, niveau_depart, reservoir, reserve,
         )
 
     if cout_sans_arret <= meilleur_cout + 1e-9:
-        return _bilan([], reste_sans_arret, valeur_fin, cout_arret)
+        return _bilan([], reste_sans_arret * PAS_LITRES, valeur_fin, cout_arret)
 
     # 5. Remonter le fil, de l'arrivée vers le départ.
     arrets = []
@@ -270,28 +280,35 @@ def optimiser(stations, consommation_totale, niveau_depart, reservoir, reserve,
         if i > 0:
             niveau = arrivee + (position - positions[i - 1])
     arrets.reverse()
-    return _bilan(arrets, meilleur_niveau, valeur_fin, cout_arret)
+    return _bilan(arrets, meilleur_niveau * PAS_LITRES, valeur_fin, cout_arret)
 
 
 def _argmin_cumule(valeurs):
-    """Pour chaque position i, l'indice du minimum de valeurs[0..i]."""
-    indices = np.zeros(len(valeurs), dtype=int)
-    meilleur, meilleur_i = INFINI, -1
-    for i, v in enumerate(valeurs):
-        if v < meilleur:
-            meilleur, meilleur_i = v, i
-        indices[i] = meilleur_i
-    return indices
+    """Pour chaque position i, l'indice du minimum de valeurs[0..i].
+
+    À égalité, le premier indice l'emporte ; tant qu'aucune valeur n'est
+    finie, l'indice vaut −1. Calcul d'un seul passage, sans boucle Python :
+    on repère les positions qui battent le minimum précédent, puis chacune
+    reste « la meilleure » jusqu'à la suivante.
+    """
+    valeurs = np.asarray(valeurs, dtype=float)
+    if len(valeurs) == 0:
+        return np.zeros(0, dtype=int)
+    precedent = np.concatenate(([INFINI], np.minimum.accumulate(valeurs)[:-1]))
+    record = valeurs < precedent
+    return np.maximum.accumulate(np.where(record, np.arange(len(valeurs)), -1))
 
 
-def _bilan(arrets, niveau_final_pas, valeur_fin, cout_arret):
-    niveau_final = round(niveau_final_pas * PAS_LITRES, 1)
+def _bilan(arrets, niveau_final, valeur_fin, cout_arret):
+    """Le bilan d'un plan, compté sur les litres exacts : ce qui est payé est
+    ce qui entre dans le réservoir, et le restant est valorisé au litre près.
+    Seuls les chiffres rendus sont arrondis, chacun une fois."""
     depense = sum(a.cout for a in arrets)
     cout_arrets = sum(a.cout_arret(cout_arret) for a in arrets)
     valeur_restant = niveau_final * valeur_fin
     return Plan(
         arrets=arrets,
-        niveau_final=niveau_final,
+        niveau_final=round(niveau_final, 1),
         depense=round(depense, 2),
         cout_arrets=round(cout_arrets, 2),
         valeur_restant=round(valeur_restant, 2),
@@ -303,9 +320,11 @@ def simuler(arrets_choisis, consommation_totale, niveau_depart, reservoir,
             valeur_fin, cout_arret=0.0):
     """Bilan d'un plan imposé : liste de (Station, litres) dans l'ordre du trajet.
 
-    Sert à chiffrer les façons de faire habituelles, pour les comparer à
-    l'optimum avec exactement la même comptabilité. Renvoie None si le plan
-    tombe en panne sèche.
+    Sert à chiffrer les façons de faire habituelles, et à recompter les plans
+    du calcul optimal, au litre exact : tous sont ainsi comparés avec la même
+    comptabilité. Renvoie None si le plan tombe en panne sèche — à un
+    demi-décilitre près, la précision du calcul optimal : un plan que ce
+    calcul juge faisable doit pouvoir être recompté.
     """
     niveau = niveau_depart
     consomme = 0.0
@@ -313,27 +332,29 @@ def simuler(arrets_choisis, consommation_totale, niveau_depart, reservoir,
     for station, litres in arrets_choisis:
         niveau -= station.consomme_avant - consomme
         consomme = station.consomme_avant
-        if niveau < -1e-9:
+        if niveau < -PAS_LITRES / 2:
             return None
         if litres <= 0:
             continue
         a_la_pompe = niveau - station.detour_litres / 2
-        if a_la_pompe < -1e-9:
+        if a_la_pompe < -PAS_LITRES / 2:
             return None
         # « Faire le plein » se demande en passant la capacité du réservoir :
-        # on ne met que ce qui rentre. Un réservoir déjà plein ne justifie
-        # aucun arrêt, donc aucun détour.
+        # on ne met que ce qui rentre. Un réservoir déjà plein (à moins d'un
+        # demi-décilitre près, ce que le pistolet ne sait pas servir) ne
+        # justifie aucun arrêt, donc aucun détour.
         litres = min(litres, reservoir - a_la_pompe)
-        if litres <= 1e-9:
+        if litres < 0.05:
             continue
         arrets.append(Arret(
             station=station, litres=round(litres, 1),
-            niveau_arrivee=round(a_la_pompe, 1),
+            niveau_arrivee=round(max(a_la_pompe, 0.0), 1),
             niveau_depart=round(a_la_pompe + litres, 1),
             plein=a_la_pompe + litres >= reservoir - 1e-6,
+            servis=litres,
         ))
         niveau = a_la_pompe + litres - station.detour_litres / 2
     niveau -= consommation_totale - consomme
-    if niveau < -1e-9:
+    if niveau < -PAS_LITRES / 2:
         return None
-    return _bilan(arrets, _indice(max(niveau, 0.0)), valeur_fin, cout_arret)
+    return _bilan(arrets, max(niveau, 0.0), valeur_fin, cout_arret)

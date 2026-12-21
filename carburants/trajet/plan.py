@@ -7,12 +7,20 @@ C'est ici que les pièces s'assemblent :
    rafraîchis en direct auprès du flux officiel — un prix de la veille peut
    avoir bougé, et une station peut être en rupture ;
 3. la consommation est calculée tronçon par tronçon, selon la vitesse ;
-4. le plan optimal est calculé, en mesurant sur la route le détour exact de
-   chaque station qu'il envisage de retenir (voir « _affiner ») ;
-5. deux façons de faire habituelles sont chiffrées avec la même comptabilité,
-   pour dire ce que le plan fait gagner.
+4. le plan est calculé plusieurs fois, avec plusieurs façons de compter le
+   temps : de « chaque centime compte » à « je suis pressé ». Le détour exact
+   de chaque station retenue est mesuré sur la route (voir
+   « _optimiser_en_affinant ») ;
+5. votre habitude — faire le plein avant de partir — est chiffrée elle aussi.
+   Tous les plans sont recomptés au litre près, avec la même comptabilité.
+   Le plan conseillé est celui qui coûte le moins selon les réglages de la
+   page, argent et temps confondus ; l'habitude sert de référence. On ne garde
+   que les options qui valent la peine (voir « _choisir_options »), chacune
+   avec son économie, son nombre d'arrêts et son détour en kilomètres et en
+   minutes.
 """
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
 import datetime as dt
 import math
 import statistics
@@ -32,14 +40,47 @@ JOURS_PRIX_PERIME = 30
 # qui donne sa valeur au carburant restant dans le réservoir.
 RAYON_PRIX_ARRIVEE_KM = 10
 
-# Nombre maximal de tours d'affinage des détours, et de détours mesurés.
-TOURS_AFFINAGE = 8
+# Détours mesurés au plus, pour tout le calcul, et tours d'affinage des
+# options autres que le plan conseillé (lui est affiné jusqu'au bout).
 DETOURS_MESURES_MAX = 40
+TOURS_AFFINAGE = 8
 
 # Les façons de faire habituelles se ravitaillent quand la jauge descend sous
 # le quart du réservoir, sans détour notable.
 SEUIL_HABITUDE = 0.25
 DETOUR_HABITUDE_KM = 1.0
+# Personne ne passe à la pompe avant de partir pour moins de deux litres.
+PLEIN_DEPART_MINI_L = 2.0
+
+# Les habitudes, dans l'ordre où l'on cherche la référence : la première qui
+# a un sens pour le trajet (une station près du départ, pour la première).
+HABITUDES = [
+    ("Plein avant de partir",
+     "le plein à la station la moins chère près du départ, puis le plein au besoin sur la route",
+     True),
+    ("Au fil de la route",
+     "le plein dans la première station du chemin quand la jauge passe sous le quart",
+     False),
+]
+
+# Les autres options : le même calcul, avec d'autres façons de compter le
+# temps. Chaque couple donne le coût d'un arrêt (en euros) et la valeur d'une
+# heure de détour (en euros de l'heure), du conducteur pour qui chaque centime
+# compte au conducteur pressé.
+VARIANTES_TEMPS = [(0.5, 4.0), (1.0, 8.0), (4.0, 30.0), (12.0, 100.0), (40.0, 300.0)]
+
+# Le temps qu'une option fait perdre : ses minutes de détour, plus cinq
+# minutes par arrêt (se garer, faire le plein, payer). Une option qui prend
+# plus de temps n'est proposée que si elle rapporte au moins ECONOMIE_MINIMALE
+# de plus qu'une option plus rapide. Au plus quatre options, en plus de la
+# référence.
+MINUTES_PAR_ARRET = 5
+ECONOMIE_MINIMALE = 0.30
+OPTIONS_MAX = 4
+
+# En deçà de cinq centimes d'écart avec l'habitude, on parle de même prix :
+# c'est l'ordre de grandeur des arrondis au dixième de litre.
+SEUIL_MEME_PRIX = 0.05
 
 
 class ParametresInvalides(ValueError):
@@ -240,64 +281,101 @@ def _mesurer_detour(itineraires, candidat):
 VITESSE_DETOUR_ESTIME = 60.0
 
 
-def _vers_station(candidat, conso, valeur_temps_h):
+def _minutes_detour(candidat):
+    """Durée du détour : mesurée si possible, sinon estimée (par défaut)."""
     minutes = candidat.get("detour_min")
     if minutes is None:
         minutes = candidat["detour_km"] / VITESSE_DETOUR_ESTIME * 60
+    return minutes
+
+
+def _vers_station(candidat, conso, valeur_temps_h):
     return optimisation.Station(
         consomme_avant=conso.a(candidat["km"]),
         prix=candidat["prix"],
         detour_litres=candidat["detour_km"] * conso.conso_route / 100,
         infos=candidat,
-        cout_fixe=minutes * valeur_temps_h / 60,
+        cout_fixe=_minutes_detour(candidat) * valeur_temps_h / 60,
     )
 
 
-def _optimiser_en_affinant(itineraires, candidats, conso, vehicule, valeur_fin,
-                           cout_arret, valeur_temps_h, detour_max_km, avertissements):
-    """Calcule le plan en mesurant les détours au fur et à mesure.
+class _Mesureur:
+    """Mesure les détours sur la route, dans la limite de DETOURS_MESURES_MAX.
 
-    Mesurer sur la route le détour de chacune des centaines de stations du
-    trajet prendrait plusieurs minutes. On procède donc par étapes : calcul du
-    plan avec des détours estimés ; mesure exacte des détours des seules
-    stations retenues ; nouveau calcul si une mesure a changé la donne. On
-    s'arrête quand le plan ne retient plus que des stations au détour mesuré.
-
-    Comme l'estimation est optimiste (la route n'est jamais plus courte que le
-    vol d'oiseau), une station écartée sur estimation l'aurait été a fortiori
-    sur mesure : le plan final est le même que si tout avait été mesuré, aux
-    sinuosités près.
+    La limite vaut pour tout le calcul : plan conseillé, autres options et
+    habitude puisent dans la même enveloppe. Ce qui est demandé en premier est
+    mesuré en premier : on commence toujours par le plan conseillé.
     """
-    mesures = 0
-    actifs = list(candidats)
-    for _ in range(TOURS_AFFINAGE):
-        plan = optimisation.optimiser(
-            [_vers_station(c, conso, valeur_temps_h) for c in actifs],
-            consommation_totale=conso.total_litres,
-            niveau_depart=vehicule["niveau_depart_l"],
-            reservoir=vehicule["reservoir_l"],
-            reserve=vehicule["reserve_l"],
-            valeur_fin=valeur_fin,
-            cout_arret=cout_arret,
-        )
-        a_mesurer = [a.station.infos for a in plan.arrets if not a.station.infos["detour_exact"]]
-        if not a_mesurer or mesures >= DETOURS_MESURES_MAX:
-            return plan, actifs
+
+    def __init__(self, itineraires, avertissements):
+        self.itineraires = itineraires
+        self.avertissements = avertissements
+        self.faites = 0
+
+    def mesurer(self, candidats):
+        """Mesure ceux qui ne l'ont pas encore été. Renvoie le nombre de mesures faites."""
+        a_faire = []
+        for c in candidats:
+            if not c["detour_exact"] and not any(c is x for x in a_faire):
+                a_faire.append(c)
+        a_faire = a_faire[:max(0, DETOURS_MESURES_MAX - self.faites)]
+        if not a_faire:
+            return 0
         with ThreadPoolExecutor(max_workers=4) as executeur:
             resultats = list(executeur.map(
-                lambda c: _essayer_mesure(itineraires, c), a_mesurer))
-        mesures += len(a_mesurer)
-        for candidat, resultat in zip(a_mesurer, resultats):
+                lambda c: _essayer_mesure(self.itineraires, c), a_faire))
+        self.faites += len(a_faire)
+        for candidat, resultat in zip(a_faire, resultats):
             candidat["detour_exact"] = True
             if resultat is None:
                 candidat["detour_estime"] = True
-                if "détour" not in " ".join(avertissements):
-                    avertissements.append(
+                if "détour" not in " ".join(self.avertissements):
+                    self.avertissements.append(
                         "Certains détours n'ont pu être mesurés sur la route : ils sont estimés.")
                 continue
             candidat["detour_km"], candidat["detour_min"] = resultat
+        return len(a_faire)
+
+
+def _optimiser_en_affinant(candidats, conso, vehicule, valeur_fin, variantes,
+                           detour_max_km, mesureur, tours):
+    """Calcule un plan par façon de compter le temps, en mesurant les détours.
+
+    variantes : liste de couples (coût d'un arrêt, valeur d'une heure de
+    détour). tours : nombre maximal de tours de mesure (zéro : calculer avec
+    ce que l'on sait, sans rien mesurer). Renvoie les plans, dans l'ordre des
+    variantes, et les stations encore en lice.
+
+    Mesurer sur la route le détour de chacune des centaines de stations du
+    trajet prendrait plusieurs minutes. On procède donc par étapes : calcul des
+    plans avec des détours estimés ; mesure exacte des détours des seules
+    stations retenues ; nouveau calcul si une mesure a changé la donne. On
+    s'arrête quand les plans ne retiennent plus que des stations au détour
+    mesuré.
+
+    Comme l'estimation est optimiste (la route n'est jamais plus courte que le
+    vol d'oiseau), une station écartée sur estimation l'aurait été a fortiori
+    sur mesure : chaque plan est le même que si tout avait été mesuré, aux
+    sinuosités près.
+    """
+    actifs = list(candidats)
+    for tour in range(tours + 1):
+        plans = []
+        for cout_arret, valeur_temps_h in variantes:
+            plans.append(optimisation.optimiser(
+                [_vers_station(c, conso, valeur_temps_h) for c in actifs],
+                consommation_totale=conso.total_litres,
+                niveau_depart=vehicule["niveau_depart_l"],
+                reservoir=vehicule["reservoir_l"],
+                reserve=vehicule["reserve_l"],
+                valeur_fin=valeur_fin,
+                cout_arret=cout_arret,
+            ))
+        retenues = [a.station.infos for p in plans for a in p.arrets]
+        if tour == tours or not mesureur.mesurer(retenues):
+            return plans, actifs
         actifs = [c for c in actifs if c["detour_km"] <= detour_max_km]
-    return plan, actifs
+    return plans, actifs  # jamais atteint : le dernier tour renvoie
 
 
 def _essayer_mesure(itineraires, candidat):
@@ -313,9 +391,13 @@ def _habitude(stations, conso, vehicule, valeur_fin, cout_arret, plein_au_depart
 
     On ne s'écarte pas de la route, on remplit le réservoir à chaque arrêt, et
     l'on s'arrête quand la jauge passe sous le quart — ou plus tôt si la
-    station suivante serait hors de portée. Avec « plein_au_depart », on
+    station suivante serait hors de portée. Pas d'arrêt, en revanche, quand on
+    peut finir le trajet sans entamer la réserve : personne ne fait le plein
+    à dix kilomètres de chez lui, à une station chère, au seul motif que la
+    jauge est basse. Avec « plein_au_depart », on
     commence par faire le plein à la station la moins chère des cinq premiers
-    kilomètres, comme on le ferait chez soi avant de prendre la route.
+    kilomètres, comme on le ferait chez soi avant de prendre la route — sauf
+    si le réservoir est déjà (presque) plein.
     """
     sur_la_route = sorted(
         (s for s in stations if s.infos["detour_km"] <= DETOUR_HABITUDE_KM),
@@ -332,17 +414,20 @@ def _habitude(stations, conso, vehicule, valeur_fin, cout_arret, plein_au_depart
         if not proches:
             return None
         depart = min(proches, key=lambda s: s.prix)
-        choix.append((depart, reservoir))
-        niveau = reservoir - depart.detour_litres / 2
-        consomme = depart.consomme_avant
-        sur_la_route = [s for s in sur_la_route if s.consomme_avant > depart.consomme_avant]
+        a_la_pompe = niveau - depart.consomme_avant - depart.detour_litres / 2
+        if reservoir - a_la_pompe >= PLEIN_DEPART_MINI_L:
+            choix.append((depart, reservoir))
+            niveau = reservoir - depart.detour_litres / 2
+            consomme = depart.consomme_avant
+            sur_la_route = [s for s in sur_la_route if s.consomme_avant > depart.consomme_avant]
     for i, s in enumerate(sur_la_route):
         niveau -= s.consomme_avant - consomme
         consomme = s.consomme_avant
         suivant = (sur_la_route[i + 1].consomme_avant if i + 1 < len(sur_la_route)
                    else conso.total_litres)
         hors_de_portee = niveau - (suivant - consomme) < reserve
-        if niveau <= SEUIL_HABITUDE * reservoir or hors_de_portee:
+        peut_finir = niveau - (conso.total_litres - consomme) >= reserve
+        if (niveau <= SEUIL_HABITUDE * reservoir and not peut_finir) or hors_de_portee:
             choix.append((s, reservoir))
             niveau = reservoir - s.detour_litres / 2
     return optimisation.simuler(choix, conso.total_litres, vehicule["niveau_depart_l"],
@@ -368,9 +453,233 @@ def _decrire_arret(arret):
         "niveau_depart": arret.niveau_depart,
         "detour_km": round(c["detour_km"], 1),
         "detour_min": c.get("detour_min"),
+        "detour_mesure": _detour_mesure(c),
         "autoroute": bool(c["sur_autoroute"]),
         "maj": c.get("maj"),
     }
+
+
+def _detour_mesure(candidat):
+    """Le détour a-t-il été mesuré sur la route (et non estimé à vol d'oiseau) ?"""
+    return bool(candidat["detour_exact"]) and not candidat.get("detour_estime")
+
+
+def _reference(actifs, conso, vehicule, valeur_fin, cout_arret, valeur_temps_h,
+               detour_max_km, mesureur):
+    """Votre habitude, chiffrée : elle sert de point de comparaison.
+
+    La première des HABITUDES qui a un sens pour ce trajet et qui respecte la
+    réserve, comme le plan doit le faire : une habitude qui finirait sur la
+    réserve paraîtrait moins chère pour une mauvaise raison. Les détours de
+    ses stations sont mesurés eux aussi, puis l'habitude est chiffrée de
+    nouveau avec les mesures. Renvoie (nom, explication, plan) ou None, et
+    les stations encore en lice.
+    """
+    for nom, explication, plein in HABITUDES:
+        def chiffrer():
+            stations = [_vers_station(c, conso, valeur_temps_h) for c in actifs]
+            return _habitude(stations, conso, vehicule, valeur_fin, cout_arret, plein)
+        habitude = chiffrer()
+        if habitude is None:
+            continue
+        if mesureur.mesurer([a.station.infos for a in habitude.arrets]):
+            actifs = [c for c in actifs if c["detour_km"] <= detour_max_km]
+            habitude = chiffrer()
+        if habitude is None or not _respecte_la_reserve(habitude, vehicule):
+            continue
+        return (nom, explication, habitude), actifs
+    return None, actifs
+
+
+def _manques_de_reserve(plan, vehicule):
+    """Où le plan passe-t-il sous la réserve, et de combien ?
+
+    Renvoie la liste des (rang, litres) : le rang de l'arrêt où l'on arrive
+    sous la réserve — ou le nombre d'arrêts, pour l'arrivée — et ce qu'il
+    manque. Comme dans le calcul optimal, qui part déjà sous la réserve peut
+    rouler sur ce qui reste jusqu'au premier arrêt. Tolérance d'un
+    demi-décilitre, pour les arrondis au dixième de litre.
+    """
+    reserve = vehicule["reserve_l"]
+    depart_sous_la_reserve = vehicule["niveau_depart_l"] < reserve
+    manques = [(i, reserve - a.niveau_arrivee) for i, a in enumerate(plan.arrets)
+               if a.niveau_arrivee < reserve - 0.05 and not (i == 0 and depart_sous_la_reserve)]
+    if plan.niveau_final < reserve - 0.05:
+        manques.append((len(plan.arrets), reserve - plan.niveau_final))
+    return manques
+
+
+def _respecte_la_reserve(plan, vehicule):
+    """Le plan garde-t-il la réserve à chaque pompe et à l'arrivée ?"""
+    return not _manques_de_reserve(plan, vehicule)
+
+
+def _rejouer(plan, conso, vehicule, valeur_fin, cout_arret):
+    """Le plan optimal, recompté au litre près, comme les habitudes.
+
+    Le calcul optimal travaille au dixième de litre : positions et détours y
+    sont arrondis. Les habitudes, elles, sont comptées au litre exact par
+    optimisation.simuler. Comparer les deux ferait apparaître des écarts de
+    quelques centimes entre deux façons de faire identiques. On recompte donc
+    chaque plan de la même façon : mêmes arrêts, même quantité (« le plein »
+    restant le plein).
+
+    Au litre exact, un plan juste au dixième peut passer un ou deux décilitres
+    sous la réserve. On complète alors de ce qui manque le dernier arrêt qui
+    précède, s'il n'est pas déjà un plein (sinon, il n'y a rien à faire : ce
+    décilitre ne vient que des arrondis). Si le recomptage change le plan (un
+    arrêt qui ne servirait plus à rien), on garde le plan tel quel.
+    """
+    reservoir = vehicule["reservoir_l"]
+    stations = [a.station for a in plan.arrets]
+    quantites = [reservoir if a.plein else a.litres for a in plan.arrets]
+    for _ in range(len(stations) + 3):
+        rejoue = optimisation.simuler(list(zip(stations, quantites)), conso.total_litres,
+                                      vehicule["niveau_depart_l"], reservoir, valeur_fin,
+                                      cout_arret)
+        if rejoue is None or len(rejoue.arrets) != len(plan.arrets):
+            return plan
+        for rang, manque in _manques_de_reserve(rejoue, vehicule):
+            a_completer = [k for k in range(rang) if not rejoue.arrets[k].plein]
+            if a_completer:
+                k = a_completer[-1]
+                quantites[k] = round(quantites[k] + math.ceil(manque * 10 - 1e-6) / 10, 1)
+                break
+        else:
+            return rejoue
+    return rejoue
+
+
+@dataclass(eq=False)
+class _Option:
+    """Un plan, et ce qu'il coûte en argent et en temps."""
+    plan: optimisation.Plan
+    nb_arrets: int
+    detour_km: float       # kilomètres de détour, tous arrêts confondus
+    detour_min: float      # minutes de détour, tous arrêts confondus
+    detour_estime: bool    # une partie du détour n'a pu être mesurée
+    # Le carburant brûlé, en euros : ce qu'on paie, moins ce que l'on gagne
+    # (ou plus ce que l'on perd) de carburant dans le réservoir entre le départ
+    # et l'arrivée, compté au prix où l'on referait le plein sur place.
+    cout_carburant: float
+    # Le même, plus le temps des arrêts et des détours compté selon les
+    # réglages : c'est ce que le plan conseillé rend le plus petit possible.
+    cout_avec_temps: float
+
+
+def _chiffrer(plan, niveau_depart, valeur_fin, cout_arret, valeur_temps_h):
+    km = minutes = 0.0
+    estime = False
+    for a in plan.arrets:
+        c = a.station.infos
+        km += c["detour_km"]
+        minutes += _minutes_detour(c)
+        if c["detour_km"] >= 0.05 and not _detour_mesure(c):
+            estime = True
+    # Le restant est valorisé au litre près (« valeur_restant ») : le niveau
+    # final affiché, arrondi au dixième, fausserait la comparaison.
+    carburant = plan.depense - plan.valeur_restant + niveau_depart * valeur_fin
+    temps = len(plan.arrets) * cout_arret + minutes * valeur_temps_h / 60
+    return _Option(plan, len(plan.arrets), round(km, 1), round(minutes, 1), estime,
+                   round(carburant, 2), round(carburant + temps, 2))
+
+
+def _signature(option, decimales=0):
+    """Les arrêts de l'option : stations et quantités, à l'unité par défaut."""
+    return tuple((a.station.infos["id"], a.station.infos["sens"], round(a.litres, decimales))
+                 for a in option.plan.arrets)
+
+
+def _arrondi(valeur):
+    """Arrondi à l'unité, la moitié vers le haut, comme sur la page."""
+    return int(math.floor(valeur + 0.5))
+
+
+def _duree(option):
+    """Le temps que l'option fait perdre, en minutes : le détour, arrondi comme
+    sur la page, plus MINUTES_PAR_ARRET par arrêt. Deux options qui affichent
+    les mêmes arrêts et les mêmes minutes prennent donc le même temps."""
+    return _arrondi(option.detour_min) + MINUTES_PAR_ARRET * option.nb_arrets
+
+
+def _plus_rapide(y, x):
+    """y fait-elle perdre moins de temps que x ?"""
+    return _duree(y) < _duree(x)
+
+
+def _domine(y, x):
+    """L'option y rend-elle l'option x inutile ?
+
+    Oui si y ne prend pas plus de temps et, quand elle en prend moins, si x ne
+    rapporte pas au moins ECONOMIE_MINIMALE de plus. À temps égal, il suffit
+    que y ne coûte pas plus.
+    """
+    if _duree(y) > _duree(x):
+        return False
+    if _plus_rapide(y, x):
+        return y.cout_carburant <= x.cout_carburant + ECONOMIE_MINIMALE
+    return y.cout_carburant <= x.cout_carburant
+
+
+def _choisir_options(options, conseillee, reference=None):
+    """Les options qui valent la peine, de la plus rapide à la plus économique.
+
+    On part du plan conseillé, toujours gardé, puis l'on passe les autres de
+    la plus rapide à la plus lente, et à temps égal de la moins chère à la
+    plus chère : chacune n'est gardée que si aucune option déjà gardée, ni
+    l'habitude, ne la rend inutile (voir « _domine »). Une option écartée n'en
+    écarte donc jamais une autre ; et une option gardée ne peut être rendue
+    inutile par une option vue après elle, qui prend au moins autant de temps
+    et, à temps égal, coûte au moins autant. S'il en reste plus de
+    OPTIONS_MAX, on garde le plan conseillé, la plus rapide, la plus
+    économique, puis les plus proches du plan conseillé selon les réglages.
+    """
+    ordre = lambda o: (_duree(o), o.cout_carburant, o.nb_arrets)  # noqa: E731
+    gardees = [conseillee]
+    juges = [reference] if reference else []
+    for x in sorted((o for o in options if o is not conseillee), key=ordre):
+        if any(_signature(x) == _signature(g) for g in gardees):
+            continue
+        if any(_domine(y, x) for y in gardees + juges):
+            continue
+        gardees.append(x)
+    gardees.sort(key=ordre)
+    if len(gardees) > OPTIONS_MAX:
+        choix = [conseillee, gardees[0], min(gardees, key=lambda o: o.cout_carburant)]
+        for o in sorted(gardees, key=lambda o: o.cout_avec_temps):
+            if not any(o is c for c in choix):
+                choix.append(o)
+        retenues = []
+        for o in choix:
+            if not any(o is r for r in retenues) and len(retenues) < OPTIONS_MAX:
+                retenues.append(o)
+        gardees = sorted(retenues, key=ordre)
+    return gardees
+
+
+def _economie(option, base):
+    """Ce que l'option fait gagner sur « base » (négatif si elle coûte plus)."""
+    return round(base.cout_carburant - option.cout_carburant, 2)
+
+
+def _etiquettes(option, gardees, conseillee, reference):
+    """Ce que l'option a de remarquable : conseillée, la plus rapide, la plus économique.
+
+    « La plus rapide » ne l'est que si elle ne prend pas plus de temps que
+    l'habitude ; « la plus économique », que si elle coûte au moins
+    SEUIL_MEME_PRIX de moins que l'habitude, ou, sans habitude, que le plan
+    conseillé — le même seuil que l'économie affichée.
+    """
+    etiquettes = ["conseillee"] if option is conseillee else []
+    if len(gardees) > 1:
+        base = reference or conseillee
+        aussi_rapide = reference is None or _duree(option) <= _duree(reference)
+        moins_chere = option is base or _economie(option, base) >= SEUIL_MEME_PRIX
+        if option is gardees[0] and aussi_rapide:
+            etiquettes.append("rapide")
+        if option is min(gardees, key=lambda o: o.cout_carburant) and moins_chere:
+            etiquettes.append("economique")
+    return etiquettes
 
 
 def _decrire_plan(plan, niveau_depart, valeur_fin):
@@ -406,14 +715,14 @@ def _profil(plan, conso, niveau_depart):
             km_arret = a.station.infos["km"]
             avant = niveau_depart - conso.a(km_arret) + ajout
             points.append({"km": round(km_arret, 1), "niveau": round(avant, 1)})
-            ajout += a.litres - a.station.detour_litres
+            ajout += a.litres_servis - a.station.detour_litres
             points.append({"km": round(km_arret, 1),
                            "niveau": round(niveau_depart - conso.a(km_arret) + ajout, 1)})
             j += 1
         points.append({"km": round(km, 1), "niveau": round(niveau_depart - conso.a(km) + ajout, 1)})
     while j < len(arrets):  # arrêt pile à l'arrivée
         a = arrets[j]
-        ajout += a.litres - a.station.detour_litres
+        ajout += a.litres_servis - a.station.detour_litres
         j += 1
     return points
 
@@ -423,22 +732,66 @@ def _nombre(valeur, decimales):
     return f"{valeur:.{decimales}f}".replace(".", ",")
 
 
+def _km_affiche(km):
+    """Le kilomètre tel que la page l'affiche : arrondi au dixième (comme dans
+    la réponse), puis à l'unité, la moitié vers le haut. La phrase et les
+    tableaux donnent ainsi le même nombre."""
+    return int(math.floor(round(km, 1) + 0.5))
+
+
+def _litres_texte(litres):
+    """Une quantité comme sur la page : au dixième sous dix litres, à l'unité au-delà."""
+    return _nombre(litres, 1) if litres < 10 else str(_arrondi(litres))
+
+
 def _ou(station):
     c = station.infos
     return f"{c.get('enseigne') or 'la station'} de {c.get('ville') or '?'}"
 
 
-def _conseil(plan, comparaisons, valeur_fin, aller_retour=False):
-    """La réponse en une phrase, avant les détails."""
+def _conseil(plan, valeur_fin, aller_retour=False, economie=None, nom_reference=None,
+             conseille=True, plus_rapide=False, identique=False):
+    """La réponse en une phrase, avant les détails.
+
+    economie : ce que le plan fait gagner sur l'habitude nommée
+    « nom_reference » — ou, sans habitude (nom_reference vide), sur le plan
+    conseillé ; négatif s'il coûte plus. plus_rapide : le plan prend-il moins
+    de temps ? identique : le plan est-il l'habitude elle-même ?
+    """
+    return _phrase_arrets(plan, valeur_fin, aller_retour, conseille) + _phrase_economie(
+        economie, nom_reference, plus_rapide, identique)
+
+
+def _phrase_economie(economie, nom_reference, plus_rapide=False, identique=False):
+    if economie is None:
+        return ""
+    if nom_reference:
+        habitude = f"votre habitude ({nom_reference.lower()})"
+        if identique:
+            return f" C'est exactement {habitude}."
+        a_qui, que_qui = f"à {habitude}", f"que {habitude}"
+    else:
+        a_qui, que_qui = "au plan conseillé", "que le plan conseillé"
+    if economie >= SEUIL_MEME_PRIX:
+        return f" Vous économisez {_nombre(economie, 2)} € par rapport {a_qui}."
+    if economie <= -SEUIL_MEME_PRIX:
+        return (f" C'est {_nombre(-economie, 2)} € de plus {que_qui}"
+                + (", pour gagner du temps." if plus_rapide else "."))
+    return f" Cela revient au même prix {que_qui}."
+
+
+def _phrase_arrets(plan, valeur_fin, aller_retour, conseille):
     arrets = plan.arrets
     if not arrets:
+        if not conseille:
+            return "Aucun arrêt : vous avez de quoi faire le trajet."
         return ("Aucun arrêt nécessaire : vous avez de quoi faire le trajet, et aucune station "
                 f"du chemin ne fait mieux que les {_nombre(valeur_fin, 3)} € du point d'arrivée, "
                 "une fois compté le temps de l'arrêt.")
     morceaux = []
     premier = arrets[0]
     if premier.station.infos["km"] <= 5:
-        quantite = "le plein" if premier.plein else f"{_nombre(premier.litres, 0)} L"
+        quantite = "le plein" if premier.plein else f"{_litres_texte(premier.litres)} L"
         morceaux.append(f"Mettez {quantite} avant de partir, chez {_ou(premier.station)} "
                         f"({_nombre(premier.station.prix, 3)} €)")
         suite = arrets[1:]
@@ -447,17 +800,12 @@ def _conseil(plan, comparaisons, valeur_fin, aller_retour=False):
         suite = arrets
     for a in suite:
         c = a.station.infos
-        ou = f"au km {_nombre(c['km_sens'], 0)}"
+        ou = f"au km {_km_affiche(c['km_sens'])}"
         if aller_retour:
             ou += " du retour" if c["sens"] == 1 else " de l'aller"
-        quantite = "faites le plein" if a.plein else f"mettez {_nombre(a.litres, 0)} L"
+        quantite = "faites le plein" if a.plein else f"mettez {_litres_texte(a.litres)} L"
         morceaux.append(f"{ou}, {quantite} chez {_ou(a.station)} ({_nombre(c['prix'], 3)} €)")
-    phrase = " ; ".join(morceaux) + "."
-    gains = [c["gain"] for c in comparaisons if c.get("gain") is not None]
-    if gains and max(gains) >= 0.5:
-        phrase += (f" Vous y gagnez jusqu'à {_nombre(max(gains), 2)} € par rapport aux "
-                   "habitudes chiffrées plus bas.")
-    return phrase
+    return " ; ".join(morceaux) + "."
 
 
 def planifier(depart, arrivee, carburant, vehicule, aller_retour=False,
@@ -531,28 +879,70 @@ def planifier(depart, arrivee, carburant, vehicule, aller_retour=False,
             "Vous partez sous la réserve : le calcul vous laisse rouler sur ce qui reste "
             "jusqu'au premier arrêt, sans tomber à sec.")
 
-    plan, actifs = _optimiser_en_affinant(
-        itineraires, candidats, conso, vehicule, valeur_fin, cout_arret,
-        valeur_temps_h, detour_max_km, avertissements)
+    # Les mesures de détour sont comptées (voir _Mesureur) : le plan des
+    # réglages passe en premier et il est affiné jusqu'au bout ; puis les
+    # autres façons de compter le temps, puis l'habitude. Enfin, tous les
+    # plans sont recalculés une dernière fois, sans rien mesurer de plus, avec
+    # tous les détours connus : une mesure faite pour l'un peut changer
+    # l'autre, et chaque plan doit correspondre aux détours affichés.
+    mesureur = _Mesureur(itineraires, avertissements)
+    reglages = (cout_arret, valeur_temps_h)
+    variantes = [reglages] + [v for v in VARIANTES_TEMPS if v != reglages]
+    _, actifs = _optimiser_en_affinant(candidats, conso, vehicule, valeur_fin, variantes[:1],
+                                       detour_max_km, mesureur, tours=DETOURS_MESURES_MAX)
+    _, actifs = _optimiser_en_affinant(actifs, conso, vehicule, valeur_fin, variantes[1:],
+                                       detour_max_km, mesureur, tours=TOURS_AFFINAGE)
+    habitude, actifs = _reference(actifs, conso, vehicule, valeur_fin, cout_arret,
+                                  valeur_temps_h, detour_max_km, mesureur)
+    plans, actifs = _optimiser_en_affinant(actifs, conso, vehicule, valeur_fin, variantes,
+                                           detour_max_km, mesureur, tours=0)
+    plans = [_rejouer(p, conso, vehicule, valeur_fin, cout_arret) for p in plans]
 
-    stations_finales = [_vers_station(c, conso, valeur_temps_h) for c in actifs]
-    comparaisons = []
-    for nom, explication, plein in (
-        ("Plein avant de partir",
-         "plein à la station la moins chère près du départ, puis plein au besoin sur la route",
-         True),
-        ("Au fil de la route",
-         "plein dans la première station du chemin quand la jauge passe sous le quart",
-         False),
-    ):
-        habitude = _habitude(stations_finales, conso, vehicule, valeur_fin, cout_arret, plein)
-        if habitude is None:
-            continue
-        comparaisons.append({
-            "nom": nom, "explication": explication,
-            **_decrire_plan(habitude, vehicule["niveau_depart_l"], valeur_fin),
-            "gain": round(habitude.cout_net - plan.cout_net, 2),
-        })
+    niveau_depart = vehicule["niveau_depart_l"]
+    chiffrer = lambda p: _chiffrer(p, niveau_depart, valeur_fin, *reglages)  # noqa: E731
+    reference = chiffrer(habitude[2]) if habitude else None
+    nom_reference = habitude[0] if habitude else None
+    # Le plan conseillé : celui qui coûte le moins selon les réglages, argent
+    # et temps confondus, une fois tous les plans recomptés au litre près.
+    # L'habitude est du nombre : le calcul optimal travaille au dixième de
+    # litre, et ses arrondis peuvent lui faire préférer, pour un centime
+    # gagné sur le papier, un plan qui coûte en vérité un peu plus. À coût
+    # égal, le moins d'arrêts, puis le moins de détour.
+    en_lice = [chiffrer(p) for p in plans] + ([replace(reference)] if reference else [])
+    conseillee = min(en_lice, key=lambda o: (o.cout_avec_temps, o.nb_arrets, o.detour_min))
+    plan = conseillee.plan
+    gardees = _choisir_options(en_lice, conseillee, reference)
+    # Les économies se comptent sur l'habitude ; sans habitude, sur le plan
+    # conseillé.
+    base = reference or conseillee
+
+    def decrire(o, etiquettes):
+        economie = _economie(o, base) if o is not base else None
+        identique = (reference is not None and o is not reference
+                     and _signature(o, 1) == _signature(reference, 1))
+        return {
+            **_decrire_plan(o.plan, niveau_depart, valeur_fin),
+            "nb_arrets": o.nb_arrets,
+            "detour_km": o.detour_km,
+            "detour_min": o.detour_min,
+            "detour_estime": o.detour_estime,
+            "duree_min": _duree(o),
+            "cout_carburant": o.cout_carburant,
+            "cout_avec_temps": o.cout_avec_temps,
+            "economie": economie,
+            "etiquettes": etiquettes,
+            "conseil": _conseil(o.plan, valeur_fin, aller_retour, economie, nom_reference,
+                                conseille=o is conseillee,
+                                plus_rapide=_plus_rapide(o, base), identique=identique),
+            "profil": _profil(o.plan, conso, niveau_depart),
+        }
+
+    options = [decrire(o, _etiquettes(o, gardees, conseillee, reference)) for o in gardees]
+    description_reference = None
+    if habitude:
+        description_reference = {**decrire(reference, ["habitude"]),
+                                  "nom": habitude[0], "explication": habitude[1]}
+    conseil = next(o["conseil"] for o in options if "conseillee" in o["etiquettes"])
 
     retenues = {a.station.infos["id"] for a in plan.arrets}
     vues = {}
@@ -563,7 +953,7 @@ def planifier(depart, arrivee, carburant, vehicule, aller_retour=False,
             "lat": c["latitude"], "lon": c["longitude"], "prix": c["prix"],
             "km": round(c["km"], 1), "km_sens": round(c["km_sens"], 1),
             "sens": "retour" if c["sens"] == 1 else "aller",
-            "detour_km": round(c["detour_km"], 1), "detour_mesure": bool(c["detour_exact"]),
+            "detour_km": round(c["detour_km"], 1), "detour_mesure": _detour_mesure(c),
             "autoroute": bool(c["sur_autoroute"]), "retenue": c["id"] in retenues,
         }
 
@@ -583,10 +973,12 @@ def planifier(depart, arrivee, carburant, vehicule, aller_retour=False,
                      "detour_max_km": detour_max_km, "eviter_autoroutes": eviter_autoroutes},
         "valeur_fin": valeur_fin, "valeur_fin_source": source_valeur,
         "prix_source": source_prix,
-        "plan": _decrire_plan(plan, vehicule["niveau_depart_l"], valeur_fin),
-        "comparaisons": comparaisons,
-        "conseil": _conseil(plan, comparaisons, valeur_fin, aller_retour),
-        "profil": _profil(plan, conso, vehicule["niveau_depart_l"]),
+        "plan": _decrire_plan(plan, niveau_depart, valeur_fin),
+        "options": options,
+        "reference": description_reference,
+        "economies_sur": "habitude" if reference else "conseillee",
+        "conseil": conseil,
+        "profil": _profil(plan, conso, niveau_depart),
         "stations": sorted(vues.values(), key=lambda s: s["km"]),
         "avertissements": avertissements,
     }
