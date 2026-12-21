@@ -526,9 +526,9 @@ Le bouton **« Préparer un trajet »**, en haut de la page, ouvre une seconde
 page (`/trajet`). On y indique le départ et la destination, ce qu'il y a dans
 le réservoir, et si l'on fait l'aller-retour (avec, au besoin, les kilomètres
 roulés sur place). L'outil répond en une phrase — par exemple « Inutile de
-passer à la pompe avant de partir ; au km 105 de l'aller, faites le plein chez
-la station de Gradignan (1,778 €). Vous économisez 4,21 € par rapport à votre
-habitude (plein avant de partir) » — puis détaille :
+passer à la pompe avant de partir ; au km 118, faites le plein chez
+TotalEnergies Access de Tresses (1,799 €). Vous économisez 2,98 € par rapport
+à votre habitude (plein avant de partir) » — puis détaille :
 
 - **les options**, en cartes à comparer d'un coup d'œil — votre habitude, le
   plan conseillé, puis les autres de la plus rapide à la plus économique :
@@ -538,14 +538,19 @@ habitude (plein avant de partir) » — puis détaille :
 
   | Option | Économie | Arrêts | Détour |
   |---|---|---|---|
-  | Votre habitude : plein avant de partir | référence | 1 | 4,2 km, 10 min |
-  | **Conseillé** (Gradignan) | **4,21 €** | 1 | 1,3 km, 6 min |
-  | Le plus rapide (Labouheyre) | 0,50 € | 1 | aucun |
-  | Le plus économique (Gradignan puis Noyant-de-Touraine) | 5,23 € | 2 | 3,6 km, 9 min |
+  | Votre habitude : plein avant de partir | référence | 1 | 2,2 km, 5 min |
+  | **Conseillé** (Tresses) | **2,98 €** | 1 | 1,9 km, 6 min |
+  | Le plus rapide (Gradignan) | −4,82 € (coûte plus) | 1 | ≈ 0,5 km, 1 min |
+  | Le plus économique (une autre station de Gradignan) | 4,10 € | 1 | 3,5 km, 11 min |
 
   Toucher une option l'affiche en détail ;
-- les **arrêts** de l'option choisie, avec la quantité à mettre et le prix payé ;
-- une **carte** du trajet, chaque station du chemin marquée de son prix ;
+- les **arrêts** de l'option choisie, avec la quantité à mettre et le prix payé.
+  **Toucher un arrêt** affiche le chemin de la station : où quitter votre route
+  (« au km 27, quittez votre route : continuez sur la D626 »), les consignes
+  pour y aller et pour repartir, où vous retrouvez la route, et le détour
+  mesuré. Le chemin est tracé sur la carte, qui s'y centre ;
+- une **carte** du trajet, chaque station du chemin marquée de son prix (la
+  molette de la souris zoome quand le pointeur est sur la carte) ;
 - le **niveau du réservoir** kilomètre par kilomètre, réserve comprise.
 
 ### Ce qu'il calcule, et comment
@@ -559,10 +564,24 @@ habitude (plein avant de partir) » — puis détaille :
    retenue que si elle est **de votre côté** : on ne traverse pas une
    autoroute. Au retour, les côtés s'inversent.
 3. **Le détour** de chaque station est d'abord estimé, puis, pour les stations
-   que le plan retient, **mesuré pour de bon** par un second calcul
-   d'itinéraire (aller à la station, puis reprendre la route). Le plan est
-   recalculé tant qu'une mesure change la donne (quarante mesures au plus, le
-   plan conseillé d'abord). Un détour resté estimé est marqué « ≈ ».
+   que le plan retient, **mesuré pour de bon** : entre deux points du trajet
+   qui encadrent la station, on compare le chemin qui passe par elle au chemin
+   direct (`carburants/trajet/acces.py`). Là où les deux tracés se séparent,
+   on quitte sa route ; là où ils se rejoignent, on la retrouve. Si le chemin
+   de la station quitte la route dès le premier point (ou ne la retrouve qu'au
+   second), la portion mesurée était trop courte : elle est doublée, deux fois
+   au plus. La station est placée à son **adresse** quand ses coordonnées
+   officielles sont arrondies au millième de degré (une centaine de mètres,
+   plus de la moitié des stations) : les adresses de toutes les stations du
+   trajet sont cherchées en un seul appel, pendant le téléchargement des prix.
+   Une station qui borde une voie rapide sans être sur une aire, et que son
+   adresse n'a pas permis de situer, est rattachée à la **route ordinaire** la
+   plus proche : on ne la rejoint pas depuis l'autoroute. Exemple : la station
+   de Labouheyre, au bord de l'A63, paraissait sans détour (rattachée à
+   l'autoroute) ; mesurée depuis sa rue, son détour est de 1,7 km et 4 min.
+   Le plan est recalculé tant qu'une
+   mesure change la donne (quarante mesures au plus, le plan conseillé
+   d'abord). Un détour resté estimé est marqué « ≈ ».
 4. **Les prix** sont ceux du jour, demandés en direct au fichier officiel ; une
    station en rupture, ou dont le prix n'a pas été mis à jour depuis un mois,
    est écartée.

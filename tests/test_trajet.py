@@ -8,6 +8,8 @@ vers le nord, l'est est à droite.
 from tests import verifier_isolement
 
 import datetime as dt
+import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -16,7 +18,7 @@ import httpx
 import numpy as np
 
 from carburants import base
-from carburants.trajet import couloir, itineraire, optimisation, plan
+from carburants.trajet import acces, couloir, itineraire, optimisation, plan
 
 
 def setUpModule():
@@ -39,6 +41,27 @@ def reponse_ign(sens_nord=True):
             for e in reversed(etapes)
         ]
     return {"distance": 55.6, "duration": 41.7, "portions": [{"steps": etapes}]}
+
+
+def geometrie(points):
+    """Une ligne au format de l'IGN (longitude d'abord), depuis des (lat, lon)."""
+    return {"coordinates": [[lon, lat] for lat, lon in points]}
+
+
+def reponse_detour(avant, apres, etapes=(), eviter_autoroutes=False, details=False):
+    """Réponse de l'IGN pour la mesure d'un détour, entre deux points de la route.
+
+    Le trajet direct fait 10,0 km et 10 min ; celui par la station, 10,6 km
+    et 12 min : un crochet vers l'est au milieu de la portion, et retour.
+    """
+    milieu = ((avant[0] + apres[0]) / 2, (avant[1] + apres[1]) / 2)
+    if not etapes:
+        return {"distance": 10.0, "duration": 10.0, "geometry": geometrie([avant, milieu, apres]),
+                "portions": [{"distance": 10.0, "steps": []}]}
+    crochet = (milieu[0], milieu[1] + 0.004)
+    return {"distance": 10.6, "duration": 12.0,
+            "geometry": geometrie([avant, milieu, crochet, milieu, apres]),
+            "portions": [{"distance": 5.3, "steps": []}, {"distance": 5.3, "steps": []}]}
 
 
 class LectureDeLItineraire(unittest.TestCase):
@@ -162,8 +185,10 @@ class AssemblageDuPlan(unittest.TestCase):
         vehicule = dict(reservoir_l=50, reserve_l=5, conso_route=5.0,
                         conso_voie_rapide=7.0, niveau_depart_l=options.pop("niveau", 4.0))
         with mock.patch.object(itineraire, "calculer", side_effect=calculer), \
-             mock.patch.object(itineraire, "distance_via", return_value=(10.6, 12.0)), \
-             mock.patch.object(itineraire, "distance_directe", return_value=(10.0, 10.0)), \
+             mock.patch.object(itineraire, "reponse", side_effect=reponse_detour), \
+             mock.patch.object(itineraire, "accrocher_hors_autoroute", side_effect=lambda p: p), \
+             mock.patch.object(itineraire, "localiser_adresse", return_value=None), \
+             mock.patch.object(itineraire, "localiser_adresses") as self.localiser_adresses, \
              mock.patch.object(plan, "prix_en_direct",
                                side_effect=httpx.ConnectError("hors ligne")):
             return plan.planifier(
@@ -177,6 +202,8 @@ class AssemblageDuPlan(unittest.TestCase):
         # l'aire du mauvais côté (4).
         ids = {s["id"] for s in r["stations"]}
         self.assertEqual(ids, {"1", "2", "3", "6"})
+        # Les adresses des stations sont cherchées en un seul appel.
+        self.localiser_adresses.assert_called_once()
         # Le restant vaut le prix le plus bas à 10 km de l'arrivée : Zêta, 1,85.
         self.assertAlmostEqual(r["valeur_fin"], 1.85)
         # Avec 4 L au départ, sous la réserve, il faut s'arrêter. Bêta (1,80)
@@ -186,6 +213,13 @@ class AssemblageDuPlan(unittest.TestCase):
         beta = next(a for a in r["plan"]["arrets"] if a["id"] == "2")
         self.assertAlmostEqual(beta["detour_km"], 0.6)
         self.assertEqual(beta["detour_min"], 2.0)
+        # La page reçoit les deux points de la route qui encadrent Bêta, pour
+        # en demander le chemin : 3 km + deux fois l'écart (0,40 km) de part
+        # et d'autre du km 11,12, soit les km 7,32 et 14,92.
+        self.assertAlmostEqual(beta["acces"]["avant_km"], 11.12 - 3.8, places=1)
+        self.assertAlmostEqual(beta["acces"]["apres_km"], 11.12 + 3.8, places=1)
+        self.assertEqual(len(beta["acces"]["avant"]), 2)
+        self.assertFalse(beta["acces"]["eviter_autoroutes"])
         self.assertIn("Prix en direct indisponibles", " ".join(r["avertissements"]))
         self.assertEqual(r["trajet"]["distance_km"], 55.6)
         self.assertTrue(r["conseil"])
@@ -327,6 +361,7 @@ def planifier_essai(candidats, total_km, niveau_depart, valeur_fin, l100=6.0, me
          mock.patch.object(plan, "Consommation", return_value=conso), \
          mock.patch.object(plan, "_stations_de_la_zone", return_value=([], "2026-12-01")), \
          mock.patch.object(plan, "_candidats", return_value=stations), \
+         mock.patch.object(acces, "localiser_stations"), \
          mock.patch.object(plan, "_essayer_mesure", side_effect=mesurer):
         r = plan.planifier({"nom": "Départ", "lat": 44.0, "lon": -1.0},
                            {"nom": "Arrivée", "lat": 45.0, "lon": -1.0}, "Gazole", vehicule,
@@ -777,3 +812,384 @@ class OptionsALaMain(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CheminDeLaStation(unittest.TestCase):
+    """Où quitter sa route, comment aller à la station, où reprendre la route."""
+
+    # Route droite vers le nord, de 44,00 à 44,10 (11 points), annoncée à
+    # 10 km par l'IGN : chaque centième de degré compte pour 1 km. Le trajet
+    # par la station quitte la route à 44,04 (km 4), part vers l'est jusqu'à
+    # -0,99, monte jusqu'à la station (44,05), puis à 44,06, et revient sur la
+    # route à 44,06 (km 6).
+    ROUTE = [(44.0 + i / 100, -1.0) for i in range(11)]
+    VIA = ROUTE[:5] + [(44.04, -0.99), (44.05, -0.99), (44.06, -0.99)] + ROUTE[6:]
+
+    def reponses(self, via_km=12.0, via_min=14.5):
+        # La station est au 7e point : 4 × 1,112 km sur la route, 0,800 km
+        # vers l'est (un centième de degré de longitude à 44° de latitude),
+        # 1,112 km vers le nord, soit 6,360 km sur 12,720 au total : la
+        # moitié du trajet, 6,0 des 12,0 km annoncés.
+        via = {"distance": via_km, "duration": via_min, "geometry": geometrie(self.VIA),
+               "portions": [{"distance": 6.0}, {"distance": 6.0}]}
+        direct = {"distance": 10.0, "duration": 10.0, "geometry": geometrie(self.ROUTE),
+                  "portions": [{"distance": 10.0}]}
+        return via, direct
+
+    def test_sortie_retour_et_detour(self):
+        d = acces.analyser(*self.reponses())
+        # Détour : 12,0 − 10,0 = 2,0 km ; 14,5 − 10 = 4,5 min.
+        self.assertAlmostEqual(d.km, 2.0)
+        self.assertAlmostEqual(d.minutes, 4.5)
+        # On quitte la route au km 4 et on la retrouve au km 6 : 4 km de route
+        # commune avant, 10 − 6 = 4 km après.
+        self.assertAlmostEqual(d.sortie_km, 4.0, places=6)
+        self.assertAlmostEqual(d.retour_km, 6.0, places=6)
+        self.assertAlmostEqual(d.commun_avant_km, 4.0, places=6)
+        self.assertAlmostEqual(d.commun_apres_km, 4.0, places=6)
+        # Le tracé du détour va de la sortie au retour, station comprise.
+        self.assertEqual(d.trace, [(44.04, -1.0), (44.04, -0.99), (44.05, -0.99),
+                                   (44.06, -0.99), (44.06, -1.0)])
+        self.assertEqual(d.station, (44.05, -0.99))
+
+    def test_station_sur_la_route(self):
+        # Le trajet par la station suit la route d'un bout à l'autre (une
+        # station au bord de la chaussée) : on ne la quitte pas.
+        via = {"distance": 10.05, "duration": 10.5, "geometry": geometrie(self.ROUTE),
+               "portions": [{"distance": 5.0}, {"distance": 5.05}]}
+        direct = {"distance": 10.0, "duration": 10.0, "geometry": geometrie(self.ROUTE),
+                  "portions": [{"distance": 10.0}]}
+        d = acces.analyser(via, direct)
+        self.assertAlmostEqual(d.sortie_km, d.retour_km, places=6)
+        self.assertAlmostEqual(d.km, 0.05)
+        self.assertEqual(len(d.trace), 1)
+
+    def test_demi_tour_sur_la_route(self):
+        # On dépasse la station par la route, on fait demi-tour au km 7 et
+        # l'on revient sur la même chaussée jusqu'à elle (44,05 ; -0,9995),
+        # puis l'on repart vers le nord. Le demi-tour fait quitter sa route :
+        # la sortie est au km 7, là où l'on recule.
+        station = (44.05, -0.9995)
+        via_points = self.ROUTE[:8] + [(44.06, -1.0), station, (44.06, -1.0)] + self.ROUTE[7:]
+        via = {"distance": 14.0, "duration": 16.0, "geometry": geometrie(via_points),
+               "portions": [{"distance": 9.0}, {"distance": 5.0}]}
+        direct = {"distance": 10.0, "duration": 10.0, "geometry": geometrie(self.ROUTE),
+                  "portions": [{"distance": 10.0}]}
+        d = acces.analyser(via, direct)
+        self.assertAlmostEqual(d.sortie_km, 7.0, places=6)
+        self.assertAlmostEqual(d.km, 4.0)
+
+    def test_reponse_inattendue(self):
+        with self.assertRaises(itineraire.ServiceIndisponible):
+            acces.analyser({"distance": 1.0}, {"distance": 1.0})
+
+    def test_consignes(self):
+        # Étapes de 12 km en tout (autant que le trajet) : la sortie est au
+        # km 4, le retour au km 8.
+        def etape(genre, km, nom="", sens=None, **autres):
+            instruction = {"type": genre, **({"modifier": sens} if sens else {}), **autres}
+            return {"instruction": instruction, "distance": km, "attributes": {"name": nom}}
+        via = {"portions": [
+            {"steps": [etape("depart", 4.0, "RTE DE TEST"),
+                       etape("turn", 1.0, "CHE DES PINS", "right"),
+                       etape("turn", 1.0, "R DE LA GARE", "left"),
+                       etape("arrive", 0.0, "R DE LA GARE", "right")]},
+            {"steps": [etape("depart", 1.0, "R DE LA GARE"),
+                       etape("turn", 0.5, "CHE DU LAC", "left"),
+                       etape("new name", 0.5, "CHE DU MOULIN", "straight"),
+                       etape("turn", 4.0, "RTE DE TEST", "right"),
+                       etape("arrive", 0.0, "RTE DE TEST")]},
+        ]}
+        self.assertEqual(acces.consignes(via, 12.0, 4.0, 8.0), [
+            {"texte": "Tournez à droite sur Chemin des Pins", "km": 1.0, "role": "sortie"},
+            {"texte": "Tournez à gauche sur Rue de la Gare", "km": 1.0, "role": None},
+            {"texte": "La station est sur votre droite", "km": None, "role": "station"},
+            {"texte": "Repartez de la station par Rue de la Gare", "km": 1.0, "role": "station"},
+            # Le changement de nom de la voie ne fait pas une consigne de plus.
+            {"texte": "Tournez à gauche sur Chemin du Lac", "km": 1.0, "role": None},
+            {"texte": "Tournez à droite sur Route de Test", "km": None, "role": "retour"},
+        ])
+        # Sans consignes de l'IGN (mesure seule), aucune consigne.
+        self.assertEqual(acces.consignes({"portions": [{}]}, 12.0, 4.0, 8.0), [])
+
+    def test_textes(self):
+        def texte(genre, nom="", sens=None, **autres):
+            instruction = {"type": genre, **({"modifier": sens} if sens else {}), **autres}
+            return acces.texte({"instruction": instruction, "attributes": {"name": nom}})
+        self.assertEqual(texte("roundabout", "RTE DE TEST", exit=2),
+                         "Au rond-point, prenez la 2e sortie sur Route de Test")
+        self.assertEqual(texte("roundabout", exit=1), "Au rond-point, prenez la 1re sortie")
+        self.assertEqual(texte("fork", "A63", "slight right"),
+                         "À l'embranchement, gardez la droite vers A63")
+        self.assertEqual(texte("off ramp", "D834", "slight right"),
+                         "Prenez la sortie légèrement à droite vers D834")
+        self.assertEqual(texte("turn", sens="uturn"), "Faites demi-tour")
+        self.assertEqual(texte("end of road", "RTE DE TEST", "left"),
+                         "Au bout de la route, tournez à gauche sur Route de Test")
+        self.assertEqual(texte("merge", "Autoroute des Estuaires/Autoroute des Landes"),
+                         "Insérez-vous sur Autoroute des Estuaires")
+        self.assertEqual(texte("arrive"), "Vous êtes à la station")
+        self.assertEqual(texte("inconnu", "RTE DE TEST"), "Continuez sur Route de Test")
+
+    def test_noms_de_voie(self):
+        for brut, lisible in [("RTE D'ESCOURCE", "Route d'Escource"),
+                              ("AV DE LA GARE", "Avenue de la Gare"),
+                              ("ZA MOULIN DE HAUT", "ZA Moulin de Haut"),
+                              ("ST PAUL LES DAX", "Saint Paul les Dax"),
+                              ("ALL DES CHENES-LIEGES", "Allée des Chenes-Lieges"),
+                              ("D834", "D834"), ("A 63", "A 63"),
+                              ("Route de Bordeaux", "Route de Bordeaux"),
+                              ("", ""), (None, "")]:
+            self.assertEqual(acces.nom_de_voie(brut), lisible)
+
+
+class MesureDuDetour(unittest.TestCase):
+    """La portion de route mesurée s'allonge quand le chemin de la station en
+    sort dès son début (ou n'y revient qu'à sa fin)."""
+
+    def setUp(self):
+        self.it = itineraire.lire_reponse(reponse_ign())
+        # Une station ordinaire au km 20, à 0,5 km de la route : portion de
+        # 3 + 2 × 0,5 = 4 km de part et d'autre, du km 16 au km 24.
+        self.candidat = {"sens": 0, "km_sens": 20.0, "ecart_km": 0.5, "voie_rapide": False,
+                         "latitude": 44.18, "longitude": -0.99}
+        self.demandes = []
+
+    def mesurer(self, sort_tout_de_suite):
+        """sort_tout_de_suite(longueur_km) : le chemin quitte-t-il la route dès
+        le premier point, pour une portion de cette longueur ?"""
+        def reponse(avant, apres, etapes=(), eviter_autoroutes=False, details=False):
+            longueur = (apres[0] - avant[0]) * 111.2
+            if etapes:
+                self.demandes.append(round(longueur))
+            self.etapes = etapes
+            r = reponse_detour(avant, apres, etapes)
+            if etapes and sort_tout_de_suite(longueur):
+                # Le chemin part vers l'est dès le premier point, et ne
+                # retrouve la route qu'au milieu de la portion.
+                crochet = (avant[0], avant[1] + 0.004)
+                milieu = ((avant[0] + apres[0]) / 2, (avant[1] + apres[1]) / 2)
+                r["geometry"] = geometrie([avant, crochet, tuple(etapes[0]), milieu, apres])
+            return r
+        with mock.patch.object(itineraire, "reponse", side_effect=reponse):
+            return plan._mesurer_detour([self.it], self.candidat)
+
+    def test_pas_d_elargissement_quand_le_chemin_suit_la_route(self):
+        km, minutes, bornes = self.mesurer(lambda longueur: False)
+        self.assertAlmostEqual(km, 0.6)
+        self.assertAlmostEqual(minutes, 2.0)
+        self.assertEqual(self.demandes, [8])
+        self.assertAlmostEqual(bornes["avant_km"], 16.0, places=3)
+
+    def test_portion_doublee(self):
+        # Sur 8 km, le chemin sort dès le km 16 : on mesure sur 16 km (km 12
+        # à 28), où il suit d'abord la route.
+        km, minutes, bornes = self.mesurer(lambda longueur: longueur < 10)
+        self.assertEqual(self.demandes, [8, 16])
+        self.assertAlmostEqual(bornes["avant_km"], 12.0, places=3)
+        self.assertAlmostEqual(bornes["apres_km"], 28.0, places=3)
+
+    def test_deux_elargissements_au_plus(self):
+        km, minutes, bornes = self.mesurer(lambda longueur: True)
+        self.assertEqual(self.demandes, [8, 16, 32])
+        self.assertAlmostEqual(bornes["avant_km"], 4.0, places=3)
+
+    def test_mesure_depuis_le_point_de_la_station(self):
+        self.candidat.update(adresse="1 rue de la Gare", code_postal="40000", ville="Essai")
+        with mock.patch.object(acces, "point_de_la_station", return_value=(44.1805, -0.9895)) as point:
+            self.mesurer(lambda longueur: False)
+        point.assert_called_once_with((44.18, -0.99), "1 rue de la Gare 40000 Essai", False)
+
+    def test_pas_d_elargissement_au_depart(self):
+        # Station au km 2 : la portion commence au départ du trajet, on ne
+        # peut pas la prendre plus tôt. Le chemin en sort tout de suite, mais
+        # de chez soi : c'est normal.
+        self.candidat.update(km_sens=2.0, latitude=44.018)
+        self.mesurer(lambda longueur: True)
+        self.assertEqual(len(self.demandes), 1)
+
+
+class StationAuBordDeLAutoroute(unittest.TestCase):
+    """Une station qui borde l'autoroute sans être sur une aire se rejoint par
+    la route ordinaire : on l'y rattache avant de mesurer son détour."""
+
+    def test_accroche_sur_la_route_ordinaire(self):
+        station = (44.2020, -0.9290)
+        # L'IGN rattache la station à 44,2008 ; -0,9293 : 0,0012° de latitude
+        # (133 m) et 0,0003° de longitude (24 m), soit 135 m.
+        reponse = {"geometry": {"coordinates": [[-0.9293, 44.2008], [-0.9290, 44.2010]]}}
+        with mock.patch.object(itineraire, "_demander", return_value=reponse) as demander:
+            self.assertEqual(itineraire.accrocher_hors_autoroute(station), (44.2008, -0.9293))
+        parametres = demander.call_args[0][0]
+        self.assertEqual(parametres["resource"], "bdtopo-pgr")
+        self.assertIn('"value": "type_autoroutier"', parametres["constraints"])
+        self.assertIn('"value": "bretelle"', parametres["constraints"])
+        # Rien de proche (plus de 500 m), ou réponse inattendue : la station
+        # reste où elle est.
+        loin = {"geometry": {"coordinates": [[-0.9290, 44.2100]]}}
+        for reponse in (loin, {"erreur": "?"}):
+            with mock.patch.object(itineraire, "_demander", return_value=reponse):
+                self.assertEqual(itineraire.accrocher_hors_autoroute(station), station)
+
+    def test_point_de_la_station(self):
+        adresse = "67 allée des Genêts 40210 Labouheyre"
+        with mock.patch.object(itineraire, "localiser_adresse",
+                               return_value=(44.2029, -0.9270)) as localiser, \
+             mock.patch.object(itineraire, "accrocher_hors_autoroute",
+                               side_effect=lambda p: (round(p[0] - 0.0001, 4), p[1])):
+            # Coordonnées au millième de degré : on prend celles de l'adresse.
+            self.assertEqual(acces.point_de_la_station((44.202, -0.929), adresse),
+                             (44.2029, -0.9270))
+            # Coordonnées précises, ou pas d'adresse : rien à chercher.
+            self.assertEqual(acces.point_de_la_station((44.20237, -0.93022), adresse),
+                             (44.20237, -0.93022))
+            self.assertEqual(acces.point_de_la_station((44.202, -0.929), ""), (44.202, -0.929))
+            self.assertEqual(localiser.call_count, 1)
+            # Au bord d'une voie rapide, retrouvée à son adresse : elle est
+            # déjà dans sa rue, inutile de la rattacher.
+            self.assertEqual(acces.point_de_la_station((44.202, -0.929), adresse, accrocher=True),
+                             (44.2029, -0.9270))
+            # Coordonnées précises au bord d'une voie rapide : rattachée à la
+            # route ordinaire la plus proche (ici, 0,0001° plus au sud).
+            self.assertEqual(acces.point_de_la_station((44.20237, -0.93022), adresse,
+                                                       accrocher=True), (44.2023, -0.93022))
+        # Adresse introuvable : les coordonnées du fichier, rattachées s'il le faut.
+        with mock.patch.object(itineraire, "localiser_adresse", return_value=None), \
+             mock.patch.object(itineraire, "accrocher_hors_autoroute",
+                               return_value=(44.2015, -0.9285)) as accrocher:
+            self.assertEqual(acces.point_de_la_station((44.202, -0.929), adresse), (44.202, -0.929))
+            self.assertEqual(acces.point_de_la_station((44.202, -0.929), adresse, accrocher=True),
+                             (44.2015, -0.9285))
+            accrocher.assert_called_once_with((44.202, -0.929))
+
+    def test_localiser_les_stations_d_un_coup(self):
+        # Seules les stations aux coordonnées approximatives et dotées d'une
+        # adresse sont cherchées.
+        with mock.patch.object(itineraire, "localiser_adresses") as localiser:
+            acces.localiser_stations([((44.202, -0.929), "1 rue A 40210 X"),
+                                      ((44.20237, -0.93022), "2 rue B 40210 X"),
+                                      ((44.3, -1.0), "")])
+        localiser.assert_called_once_with([("1 rue A 40210 X", (44.202, -0.929))])
+
+    def test_localiser_des_adresses_en_un_appel(self):
+        pres_de = (44.202, -0.929)
+        itineraire._adresses.clear()
+        itineraire._adresses[("déjà vue", 44.202, -0.929)] = None
+        r = mock.Mock()
+        # Réponse du service : les colonnes envoyées, puis les résultats. La
+        # ligne 0 est trouvée au numéro près à 187 m ; la ligne 1 n'est que la
+        # rue ; la ligne 2 est à 0,006° de latitude (667 m).
+        r.text = ("n,adresse,lat,lon,result_type,result_score,latitude,longitude\n"
+                  "0,67 allée,44.202000,-0.929000,housenumber,0.88,44.202868,-0.926986\n"
+                  "1,rue sans numéro,44.202000,-0.929000,street,0.9,44.2025,-0.9280\n"
+                  "2,\"1, place loin\",44.202000,-0.929000,housenumber,0.95,44.208,-0.929\n")
+        with mock.patch.object(itineraire.httpx, "post", return_value=r) as post:
+            itineraire.localiser_adresses([("67 allée", pres_de), ("rue sans numéro", pres_de),
+                                           ("1, place loin", pres_de), ("déjà vue", pres_de),
+                                           ("67 allée", pres_de)])
+        self.assertEqual(post.call_count, 1)
+        envoye = post.call_args.kwargs["files"]["data"][1].decode("utf-8")
+        self.assertEqual(envoye.splitlines(), [
+            "n,adresse,lat,lon", "0,67 allée,44.202000,-0.929000",
+            "1,rue sans numéro,44.202000,-0.929000", '2,"1, place loin",44.202000,-0.929000'])
+        # Les réponses sont en mémoire : localiser_adresse ne redemande rien.
+        with mock.patch.object(itineraire.httpx, "get") as get:
+            self.assertEqual(itineraire.localiser_adresse("67 allée", pres_de), (44.202868, -0.926986))
+            self.assertIsNone(itineraire.localiser_adresse("rue sans numéro", pres_de))
+            self.assertIsNone(itineraire.localiser_adresse("1, place loin", pres_de))
+            get.assert_not_called()
+        # Tout est déjà connu : aucun appel. Service en panne : rien retenu.
+        with mock.patch.object(itineraire.httpx, "post") as post:
+            itineraire.localiser_adresses([("67 allée", pres_de)])
+            post.assert_not_called()
+        with mock.patch.object(itineraire.httpx, "post", side_effect=httpx.ConnectError("hors ligne")):
+            itineraire.localiser_adresses([("autre", pres_de)])
+        self.assertNotIn(("autre", 44.202, -0.929), itineraire._adresses)
+
+    def test_localiser_une_adresse(self):
+        def reponse(genre="housenumber", score=0.8, lat=44.202868, lon=-0.926986):
+            r = mock.Mock()
+            r.json.return_value = {"features": [{"properties": {"type": genre, "score": score},
+                                                 "geometry": {"coordinates": [lon, lat]}}]}
+            return r
+        pres_de = (44.202, -0.929)
+        itineraire._adresses.clear()
+        # Au numéro près, à 187 m : retenue (et gardée en mémoire).
+        with mock.patch.object(itineraire.httpx, "get", return_value=reponse()) as get:
+            self.assertEqual(itineraire.localiser_adresse("67 allée", pres_de), (44.202868, -0.926986))
+            self.assertEqual(itineraire.localiser_adresse("67 allée", pres_de), (44.202868, -0.926986))
+            self.assertEqual(get.call_count, 1)
+        # Seulement la rue, score trop faible, ou à 0,006° de latitude (667 m) : écartée.
+        for mauvaise in (reponse(genre="street"), reponse(score=0.4), reponse(lat=44.208)):
+            itineraire._adresses.clear()
+            with mock.patch.object(itineraire.httpx, "get", return_value=mauvaise):
+                self.assertIsNone(itineraire.localiser_adresse("67 allée", pres_de))
+        itineraire._adresses.clear()
+        with mock.patch.object(itineraire.httpx, "get", side_effect=httpx.ConnectError("hors ligne")):
+            self.assertIsNone(itineraire.localiser_adresse("67 allée", pres_de))
+
+    def test_qui_accrocher(self):
+        it = itineraire.lire_reponse(reponse_ign())
+        base_candidat = {"km_sens": 40.0, "ecart_km": 0.2}
+        # Sur voie rapide, station ordinaire : rattachée. Sur une aire, ou au
+        # bord d'une route ordinaire : telle quelle.
+        for voie_rapide, sur_autoroute, attendu in ((True, 0, True), (True, 1, False),
+                                                    (False, 0, False)):
+            candidat = {**base_candidat, "voie_rapide": voie_rapide, "sur_autoroute": sur_autoroute}
+            self.assertEqual(plan._bornes(it, candidat, 5.0)["accrocher"], attendu)
+
+
+class MemoireDesItineraires(unittest.TestCase):
+    """Deux mesures menées en parallèle peuvent demander le même trajet : il
+    n'est demandé qu'une fois à l'IGN."""
+
+    def setUp(self):
+        itineraire._cache.clear()
+        self.addCleanup(itineraire._cache.clear)
+
+    def _deux_demandes(self, reponses):
+        entree, liberer = threading.Event(), threading.Event()
+        suite = iter(reponses)
+
+        def get(*args, **kwargs):
+            entree.set()
+            liberer.wait(5)
+            reponse = next(suite)
+            if isinstance(reponse, Exception):
+                raise reponse
+            return reponse
+
+        resultats = []
+
+        def demander():
+            try:
+                resultats.append(itineraire._demander({"start": "1,2"}))
+            except itineraire.ServiceIndisponible as erreur:
+                resultats.append(erreur)
+
+        with mock.patch.object(itineraire.httpx, "get", side_effect=get) as appel:
+            premier = threading.Thread(target=demander)
+            premier.start()
+            entree.wait(5)
+            second = threading.Thread(target=demander)
+            second.start()
+            time.sleep(0.05)     # le second attend la réponse du premier
+            liberer.set()
+            premier.join(5)
+            second.join(5)
+        return appel.call_count, resultats
+
+    def test_une_seule_demande(self):
+        reponse = mock.Mock(status_code=200)
+        reponse.json.return_value = {"distance": 1}
+        appels, resultats = self._deux_demandes([reponse])
+        self.assertEqual(appels, 1)
+        self.assertEqual(resultats, [{"distance": 1}, {"distance": 1}])
+
+    def test_le_second_reessaie_si_le_premier_echoue(self):
+        reponse = mock.Mock(status_code=200)
+        reponse.json.return_value = {"distance": 1}
+        appels, resultats = self._deux_demandes([httpx.ConnectError("coupure"), reponse])
+        self.assertEqual(appels, 2)
+        self.assertIsInstance(resultats[0], itineraire.ServiceIndisponible)
+        self.assertEqual(resultats[1], {"distance": 1})

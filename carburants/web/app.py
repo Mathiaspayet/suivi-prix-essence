@@ -20,7 +20,7 @@ from starlette.requests import Request
 from carburants import base, config, reglages, variations
 from carburants.modele import entrainement
 from carburants.sources import stations
-from carburants.trajet import itineraire, optimisation, plan
+from carburants.trajet import acces, itineraire, optimisation, plan
 
 DOSSIER_WEB = config.RACINE / "carburants" / "web"
 
@@ -490,6 +490,32 @@ def api_trajet(demande: dict = Body(...)):
             "une réserve plus faible, ou partez avec davantage dans le réservoir."))
     except itineraire.ServiceIndisponible as erreur:
         raise HTTPException(503, str(erreur))
+
+
+@application.post("/api/trajet/acces")
+def api_acces(demande: dict = Body(...)):
+    """Le chemin d'une station : où quitter sa route, comment y aller, où la reprendre.
+
+    La page envoie les deux points de la route qui encadrent la station
+    (« acces » de chaque arrêt du plan) et la station elle-même.
+    """
+    def point(cle):
+        try:
+            lat, lon = (float(x) for x in demande[cle])
+        except (KeyError, TypeError, ValueError):
+            raise HTTPException(400, f"Point « {cle} » manquant ou invalide.")
+        if not (41 <= lat <= 51.5 and -5.5 <= lon <= 10):
+            raise HTTPException(400, "Les points doivent être en France métropolitaine.")
+        return lat, lon
+
+    avant, station, apres = point("avant"), point("station"), point("apres")
+    try:
+        station = acces.point_de_la_station(station, str(demande.get("adresse") or "")[:200],
+                                            bool(demande.get("accrocher")))
+        detour = acces.calculer(avant, station, apres, bool(demande.get("eviter_autoroutes")))
+    except itineraire.ServiceIndisponible as erreur:
+        raise HTTPException(503, str(erreur))
+    return acces.decrire(detour)
 
 
 # --- Configuration ---------------------------------------------------------
