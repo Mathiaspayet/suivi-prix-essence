@@ -530,16 +530,17 @@ passer à la pompe avant de partir ; au km 105 de l'aller, faites le plein chez
 la station de Gradignan (1,778 €). Vous économisez 4,21 € par rapport à votre
 habitude (plein avant de partir) » — puis détaille :
 
-- **les options**, en cartes à comparer d'un coup d'œil, de la plus rapide à
-  la plus économique : pour chacune, l'**économie** par rapport à votre
+- **les options**, en cartes à comparer d'un coup d'œil — votre habitude, le
+  plan conseillé, puis les autres de la plus rapide à la plus économique :
+  pour chacune, l'**économie** par rapport à votre
   habitude, le **nombre d'arrêts** et le **détour en kilomètres et en
   minutes**. Exemple réel, Mimizan → Paris avec 24 L au départ :
 
   | Option | Économie | Arrêts | Détour |
   |---|---|---|---|
   | Votre habitude : plein avant de partir | référence | 1 | 4,2 km, 10 min |
-  | Le plus rapide (Labouheyre) | 0,50 € | 1 | aucun |
   | **Conseillé** (Gradignan) | **4,21 €** | 1 | 1,3 km, 6 min |
+  | Le plus rapide (Labouheyre) | 0,50 € | 1 | aucun |
   | Le plus économique (Gradignan puis Noyant-de-Touraine) | 5,23 € | 2 | 3,6 km, 9 min |
 
   Toucher une option l'affiche en détail ;

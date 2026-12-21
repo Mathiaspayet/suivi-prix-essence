@@ -229,13 +229,23 @@ class AssemblageDuPlan(unittest.TestCase):
                     if o is not ref:
                         self.assertAlmostEqual(
                             o["economie"], ref["cout_carburant"] - o["cout_carburant"], places=2)
-                # De la plus rapide à la plus économique : minutes de détour,
-                # plus cinq minutes par arrêt.
-                ordre = [o["duree_min"] for o in r["options"]]
+                # Le plan conseillé d'abord, puis les autres de la plus rapide
+                # à la plus économique : minutes de détour, plus cinq minutes
+                # par arrêt.
+                self.assertIs(r["options"][0], conseillee)
+                ordre = [o["duree_min"] for o in r["options"][1:]]
                 self.assertEqual(ordre, sorted(ordre))
-                for o in r["options"]:
-                    self.assertEqual(o["duree_min"],
-                                     round(o["detour_min"] + 1e-9) + 5 * o["nb_arrets"])
+                for o in r["options"] + [ref]:
+                    self.assertEqual(o["duree_min"], o["detour_min"] + 5 * o["nb_arrets"])
+                    # Les minutes et les kilomètres de la carte sont la somme
+                    # de ceux du tableau des arrêts, et le montant payé la somme
+                    # de la colonne « Payer ».
+                    self.assertEqual(o["detour_min"],
+                                     sum(a["detour_min_compte"] for a in o["arrets"]))
+                    self.assertAlmostEqual(o["detour_km"],
+                                           sum(a["detour_km"] for a in o["arrets"]), places=6)
+                    self.assertAlmostEqual(o["depense"],
+                                           sum(a["cout"] for a in o["arrets"]), places=6)
                 self.assertLessEqual(len(r["options"]), plan.OPTIONS_MAX)
 
     def test_reservoir_plein_pas_d_arret_fictif(self):
@@ -474,7 +484,10 @@ class OptionsALaMain(unittest.TestCase):
         s = station_essai("C", 1.0, 1.80, detour_km=1.2, mesure=False)
         p = optimisation.simuler([(s, 20.0)], 5.0, 10.0, 50.0, 1.80)
         o = plan._chiffrer(p, 10.0, 1.80, 2.0, 15.0)
-        self.assertEqual((o.detour_min, o.detour_estime), (1.2, True))
+        # La carte affiche 1 min (arrondi par arrêt, comme le tableau) et le
+        # temps est compté sur ces minutes affichées : 1 × 15/60 = 0,25 €.
+        self.assertEqual((o.detour_min, o.minutes_exactes, o.detour_estime), (1, 1.2, True))
+        self.assertAlmostEqual(o.cout_avec_temps - o.cout_carburant, 2.0 + 0.25, places=2)
 
     def test_choix_des_options(self):
         conseillee = option_essai(1, 2.0, 80.00, "C")
@@ -652,6 +665,55 @@ class OptionsALaMain(unittest.TestCase):
                                   4.9, 72.0, 2.0, 8.82, 65.18)
         rejoue = plan._rejouer(plein, SimpleNamespace(total_litres=45.06), vehicule, 1.80, 2.0)
         self.assertEqual((rejoue.arrets[0].litres, rejoue.niveau_final), (40.0, 4.9))
+
+    def test_rejouer_ne_complete_pas_avant_un_plein(self):
+        # A (au départ, 10 L, pas un plein), puis B après 14 L, où l'on fait
+        # le plein. Trajet de 60,06 L : en B on arrive avec 10 + 10 − 14 = 6 L,
+        # on remplit à 50 L, et l'on arrive avec 50 − 46,06 = 3,94 L, sous la
+        # réserve. Mettre plus chez A ne changerait rien (le plein de B remet
+        # le réservoir à ras) : A garde ses 10 L.
+        def station(nom, avant):
+            return optimisation.Station(avant, 1.80, 0.0, {"id": nom, "sens": 0, "km": avant * 20,
+                                                          "detour_km": 0.0, "detour_exact": True})
+        a, b = station("A", 0.0), station("B", 14.0)
+        vehicule = dict(reservoir_l=50.0, reserve_l=5.0, niveau_depart_l=10.0)
+        optimal = optimisation.Plan([optimisation.Arret(a, 10.0, 10.0, 20.0, False),
+                                     optimisation.Arret(b, 44.0, 6.0, 50.0, True)],
+                                    3.9, 97.2, 4.0, 7.02, 94.18)
+        rejoue = plan._rejouer(optimal, SimpleNamespace(total_litres=60.06), vehicule, 1.80, 2.0)
+        self.assertEqual([x.litres for x in rejoue.arrets], [10.0, 44.0])
+        self.assertEqual(rejoue.niveau_final, 3.9)
+
+    def test_la_plus_rapide_departagee_par_les_minutes_exactes(self):
+        # L'habitude et l'option X affichent toutes deux 1 arrêt et 2 min de
+        # détour. Les minutes exactes départagent : 1,6 min pour X contre
+        # 2,4 pour l'habitude. X est donc au moins aussi rapide que
+        # l'habitude, et c'est la plus rapide des options gardées.
+        habitude = option_essai(1, 2, 80.00, "H")
+        habitude.minutes_exactes = 2.4
+        x = option_essai(1, 2, 79.00, "X")
+        x.minutes_exactes = 1.6
+        econome = option_essai(2, 8, 78.00, "E")
+        gardees = [x, econome]
+        self.assertEqual(plan._etiquettes(x, gardees, x, habitude), ["conseillee", "rapide"])
+        # Le contraire : 2,4 min pour X contre 1,6 pour l'habitude. X n'est
+        # plus rapide que l'habitude qu'en apparence : pas d'étiquette.
+        habitude.minutes_exactes, x.minutes_exactes = 1.6, 2.4
+        self.assertEqual(plan._etiquettes(x, gardees, x, habitude), ["conseillee"])
+
+    def test_station_au_km_cinq_virgule_zero_trois(self):
+        # 5,03 km s'affiche « km 5,0 » : la station est au départ, et la
+        # phrase le dit, comme l'habitude qui la choisit.
+        s = station_essai("D", 0.2, 1.80)
+        s.infos.update(ville="Départville", enseigne="Delta", km_sens=5.03, km=5.03, prix=1.80)
+        p = optimisation.simuler([(s, 20.0)], 30.0, 20.0, 50.0, 1.85)
+        self.assertTrue(plan._conseil(p, 1.85).startswith(
+            "Mettez 20 L avant de partir, chez Delta de Départville"))
+        # 5,06 km s'affiche « km 5,1 » : plus au départ. La page et la phrase
+        # le donnent alors à l'unité, « km 5 ».
+        s.infos.update(km_sens=5.06, km=5.06)
+        self.assertTrue(plan._conseil(p, 1.85).startswith(
+            "Inutile de passer à la pompe avant de partir ; au km 5, mettez 20 L"))
 
     def test_plein_de_depart_pas_pour_quelques_decilitres(self):
         # 49,9 L dans un réservoir de 50 L : l'habitude ne fait pas le détour

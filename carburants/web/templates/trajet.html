@@ -182,7 +182,7 @@ td.retenue { font-weight: 650; }
       <h2 id="titre-option">Le plan conseillé</h2>
       <p class="conseil" id="conseil"></p>
       <p class="conseil-detail" id="conseil-detail"></p>
-      <h3 class="options-titre">Les options, de la plus rapide à la plus économique</h3>
+      <h3 class="options-titre">Votre habitude, le plan conseillé, puis les autres options, de la plus rapide à la plus économique</h3>
       <div class="options-plan" id="options"></div>
       <p class="lecture" id="lecture-options"></p>
     </section>
@@ -459,8 +459,13 @@ function titreOption(o) {
   return "Une autre possibilité";
 }
 const texteArrets = (n) => n === 0 ? "aucun arrêt" : `${n} arrêt${n > 1 ? "s" : ""}`;
-const texteDetour = (o) => o.detour_km < 0.05 && o.detour_min < 0.5 ? "sans détour"
-  : `détour ${o.detour_estime ? "≈ " : ""}${virgule(o.detour_km, 1)} km, ${Math.round(o.detour_min)} min`;
+/* Les minutes de détour, déjà arrondies par le serveur ; la carte donne la
+   somme de celles du tableau des arrêts. */
+const texteMinutes = (m) => m === 0 ? "< 1 min" : `${m} min`;
+const texteDetour = (o) => o.detour_km < 0.05 && o.detour_min === 0 ? "sans détour"
+  : `détour ${o.detour_estime ? "≈ " : ""}${virgule(o.detour_km, 1)} km, ${texteMinutes(o.detour_min)}`;
+const detourArret = (a) => a.detour_km < 0.05 && a.detour_min_compte === 0 ? "aucun"
+  : `${a.detour_mesure ? "" : "≈ "}${virgule(a.detour_km, 1)} km, ${texteMinutes(a.detour_min_compte)}`;
 /* Même seuil que la phrase du serveur : sous cinq centimes, c'est le même prix. */
 const SEUIL_MEME_PRIX = 0.05;
 function montantOption(o, r) {
@@ -486,8 +491,8 @@ function afficher(r) {
     + `${virgule(t.distance_km, 0)} km, ${duree(t.duree_min)} de route · `
     + `consommation estimée ${litres(t.consommation_l)}.`;
 
-  // L'habitude d'abord, comme point de comparaison, puis les options de la
-  // plus rapide à la plus économique.
+  // L'habitude d'abord, comme point de comparaison, puis le plan conseillé,
+  // puis les autres options de la plus rapide à la plus économique.
   r.cartes = [...(r.reference ? [r.reference] : []), ...r.options];
   document.getElementById("options").innerHTML = r.cartes.map((o, i) => `
     <button type="button" class="option${o.etiquettes.includes("habitude") ? " habitude" : ""}${o.etiquettes.includes("conseillee") ? " conseillee" : ""}"
@@ -553,9 +558,7 @@ function choisirOption(i, touchee = false) {
       <td><span class="rang">${k + 1}</span></td>
       <td class="identite"><span class="enseigne">${echapper(a.enseigne)}</span>
         <span class="lieu">${echapper(a.ville)}</span>${a.autoroute ? '<span class="badge-autoroute">aire</span>' : ""}
-        ${discret(ouEst(a, t.aller_retour) + " · détour " + (a.detour_km < 0.05 ? "aucun"
-          : (a.detour_mesure ? "" : "≈ ") + virgule(a.detour_km, 1) + " km"
-            + (a.detour_mesure && a.detour_min ? ", " + Math.round(a.detour_min) + " min" : "")))}</td>
+        ${discret(ouEst(a, t.aller_retour) + " · détour " + detourArret(a))}</td>
       <td class="nombre"><b>${a.plein ? "le plein" : litres(a.litres)}</b>${discret(a.plein ? "≈ " + litres(a.litres) : "&nbsp;")}</td>
       <td class="nombre">${euros(a.cout)}${discret(virgule(a.prix, 3) + " €/L")}</td>
     </tr>`).join("")}</tbody>`;

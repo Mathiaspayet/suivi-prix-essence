@@ -302,8 +302,8 @@ def _argmin_cumule(valeurs):
 def _bilan(arrets, niveau_final, valeur_fin, cout_arret):
     """Le bilan d'un plan, compté sur les litres exacts : ce qui est payé est
     ce qui entre dans le réservoir, et le restant est valorisé au litre près.
-    Seuls les chiffres rendus sont arrondis, chacun une fois."""
-    depense = sum(a.cout for a in arrets)
+    La dépense est la somme de ce qui est débité à chaque pompe, au centime."""
+    depense = sum(round(a.cout, 2) for a in arrets)
     cout_arrets = sum(a.cout_arret(cout_arret) for a in arrets)
     valeur_restant = niveau_final * valeur_fin
     return Plan(
