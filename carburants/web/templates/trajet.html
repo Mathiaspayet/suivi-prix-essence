@@ -83,6 +83,20 @@ h3.options-titre { font-size: 14px; font-weight: 600; color: var(--encre-2); mar
 .attente { color: var(--encre-2); font-size: 14px; }
 .erreur { color: var(--critique-texte); font-weight: 600; font-size: 14px; margin: 0; }
 td.retenue { font-weight: 650; }
+/* Le chemin d'une station : on touche l'arrêt, le détail s'ouvre dessous. */
+#tableau-arrets tr.arret { cursor: pointer; }
+#tableau-arrets tr.arret:hover td, #tableau-arrets tr.arret.ouvert td { background: var(--plan); }
+.bouton-acces { font: inherit; font-size: 12.5px; font-weight: 600; color: var(--serie-1);
+  background: none; border: none; padding: 2px 0; cursor: pointer;
+  text-decoration: underline; text-underline-offset: 2px; }
+.bouton-acces:focus-visible { outline: 2px solid var(--serie-1); outline-offset: 2px; }
+#tableau-arrets tr.ligne-acces td { background: var(--plan); padding: 4px 12px 14px 40px; }
+.acces-resume { font-size: 13.5px; color: var(--encre-2); margin: 0 0 8px; line-height: 1.45; }
+.acces-consignes { margin: 0; padding-left: 20px; font-size: 13.5px; line-height: 1.45; }
+.acces-consignes li { margin: 4px 0; }
+.acces-consignes li.station { font-weight: 650; }
+.acces-consignes .distance { color: var(--encre-3); font-size: 12.5px; white-space: nowrap; }
+.acces-actions { margin: 8px 0 0; }
 .explication { font-size: 13.5px; color: var(--encre-2); }
 .explication p { margin: 0 0 8px; }
 </style>
@@ -235,6 +249,12 @@ td.retenue { font-weight: 650; }
         peut être votre habitude elle-même. Le temps d'une option, ce sont ses minutes de détour
         plus cinq minutes par arrêt. On ne vous montre que les options qui valent la peine :
         une option plus longue doit rapporter au moins 30 centimes de plus qu'une plus rapide.</p>
+      <p>Le détour d'une station est mesuré sur la route : on compare, entre deux points du
+        trajet qui l'encadrent, le chemin qui passe par elle au chemin direct. Là où les deux
+        se séparent, on quitte sa route ; là où ils se rejoignent, on la retrouve. La station
+        est placée à son adresse quand ses coordonnées officielles sont approximatives, et une
+        station qui borde l'autoroute sans être sur une aire se rejoint par la route
+        ordinaire. Touchez un arrêt pour voir son chemin, consignes comprises.</p>
       <p>Les prix du retour sont ceux d'aujourd'hui : pour un retour lointain, ils auront pu
         bouger d'ici là.</p>
     </section>
@@ -526,6 +546,7 @@ function afficher(r) {
     `Carburant restant compté à ${virgule(r.valeur_fin, 3)} €/L : ${r.valeur_fin_source}.`,
     `Détour accepté jusqu'à ${virgule(r.reglages.detour_max_km, 1)} km.`,
     "« ≈ » : détour estimé à vol d'oiseau ; les autres sont mesurés sur la route.",
+    "Touchez un arrêt pour voir le chemin de la station. La molette zoome sur la carte.",
     ...r.avertissements,
   ];
   document.getElementById("notes").innerHTML = notes.map((n) => `<li>${echapper(n)}</li>`).join("");
@@ -540,6 +561,8 @@ function afficher(r) {
    les cartes empilées la font sortir par le haut. */
 function choisirOption(i, touchee = false) {
   const r = resultat, t = r.trajet, o = r.cartes[i];
+  optionChoisie = i;
+  accesOuvert = null;
   document.querySelectorAll("#options .option").forEach((b) => {
     b.setAttribute("aria-pressed", String(Number(b.dataset.i) === i));
   });
@@ -554,14 +577,19 @@ function choisirOption(i, touchee = false) {
   const discret = (x) => `<br><span style="color:var(--encre-3);font-weight:400">${x}</span>`;
   document.getElementById("tableau-arrets").innerHTML = `
     <thead><tr><th></th><th>Où</th><th class="nombre">Mettre</th><th class="nombre">Payer</th></tr></thead>
-    <tbody>${arrets.map((a, k) => `<tr>
+    <tbody>${arrets.map((a, k) => `<tr class="arret" data-k="${k}">
       <td><span class="rang">${k + 1}</span></td>
       <td class="identite"><span class="enseigne">${echapper(a.enseigne)}</span>
         <span class="lieu">${echapper(a.ville)}</span>${a.autoroute ? '<span class="badge-autoroute">aire</span>' : ""}
-        ${discret(ouEst(a, t.aller_retour) + " · détour " + detourArret(a))}</td>
+        ${discret(ouEst(a, t.aller_retour) + " · détour " + detourArret(a))}
+        <br><button type="button" class="bouton-acces" aria-expanded="false">${TEXTE_OUVRIR}</button></td>
       <td class="nombre"><b>${a.plein ? "le plein" : litres(a.litres)}</b>${discret(a.plein ? "≈ " + litres(a.litres) : "&nbsp;")}</td>
       <td class="nombre">${euros(a.cout)}${discret(virgule(a.prix, 3) + " €/L")}</td>
     </tr>`).join("")}</tbody>`;
+  // Toucher un arrêt (ou son lien) ouvre le chemin pour y aller.
+  document.querySelectorAll("#tableau-arrets tr.arret").forEach((ligne) => {
+    ligne.addEventListener("click", () => basculerAcces(Number(ligne.dataset.k)));
+  });
 
   dessinerCarte(r, o);
   dessinerReservoir(r, o);
@@ -582,13 +610,15 @@ function choisirOption(i, touchee = false) {
 let carte, coucheTrajet;
 function dessinerCarte(r, option) {
   if (!carte) {
-    carte = L.map("carte", { scrollWheelZoom: false });
+    // La molette zoome quand le pointeur est sur la carte.
+    carte = L.map("carte", { scrollWheelZoom: true });
     L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
       maxZoom: 18,
       attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
     }).addTo(carte);
   }
   if (coucheTrajet) coucheTrajet.remove();
+  if (coucheAcces) { coucheAcces.remove(); coucheAcces = null; }
   coucheTrajet = L.layerGroup().addTo(carte);
 
   // Aller en bleu, retour en orange : les deux couleurs de série de l'accueil.
@@ -638,6 +668,138 @@ function dessinerCarte(r, option) {
     + (r.trajet.traces.length > 1 ? `<span><span class="trait" style="background:${couleurs[1]}"></span>retour</span>` : "")
     + `<span><span class="rang" style="width:16px;height:16px;font-size:10px">1</span> arrêt de l'option choisie</span>`
     + PALIERS_PRIX.map((p) => `<span><span class="puce" style="background:${p.fond}"></span>${p.nom}</span>`).join("");
+}
+
+/* --- Le chemin d'une station -----------------------------------------------
+   Toucher un arrêt demande au serveur le chemin de la station : où quitter sa
+   route, les consignes pour y aller, où reprendre la route. Il est tracé sur
+   la carte, qui s'y centre ; toucher l'arrêt une seconde fois le referme. */
+const TEXTE_OUVRIR = "Comment y aller ▾", TEXTE_FERMER = "Masquer le chemin ▴";
+const memoireAcces = new Map();
+let optionChoisie = 0, accesOuvert = null, coucheAcces = null;
+
+function fermerAcces() {
+  document.querySelectorAll("#tableau-arrets tr.ligne-acces").forEach((x) => x.remove());
+  document.querySelectorAll("#tableau-arrets tr.arret").forEach((ligne) => {
+    ligne.classList.remove("ouvert");
+    const bouton = ligne.querySelector(".bouton-acces");
+    bouton.setAttribute("aria-expanded", "false");
+    bouton.textContent = TEXTE_OUVRIR;
+  });
+  if (coucheAcces) { coucheAcces.remove(); coucheAcces = null; }
+  if (accesOuvert !== null && carte) carte.fitBounds(L.latLngBounds(resultat.trajet.traces.flat()).pad(0.08));
+  accesOuvert = null;
+}
+
+async function basculerAcces(k) {
+  const dejaOuvert = accesOuvert === k;
+  fermerAcces();
+  if (dejaOuvert) return;
+  accesOuvert = k;
+  const a = resultat.cartes[optionChoisie].arrets[k];
+  const ligne = document.querySelector(`#tableau-arrets tr.arret[data-k="${k}"]`);
+  const bouton = ligne.querySelector(".bouton-acces");
+  ligne.classList.add("ouvert");
+  bouton.setAttribute("aria-expanded", "true");
+  bouton.textContent = TEXTE_FERMER;
+  const detail = document.createElement("tr");
+  detail.className = "ligne-acces";
+  detail.innerHTML = `<td colspan="4"><div aria-live="polite"><p class="attente">Calcul du chemin…</p></div></td>`;
+  ligne.after(detail);
+  const zone = detail.querySelector("div");
+
+  if (a.autoroute || !a.acces) {
+    zone.innerHTML = `<p class="acces-resume">${a.autoroute
+      ? `Station d'une aire de l'autoroute, de votre côté, au ${kmDuTrajet(a, a.km_sens)} : suivez
+         la bretelle de l'aire de service, faites le plein, puis reprenez l'autoroute. Détour
+         d'environ ${virgule(a.detour_km, 1)} km.`
+      : "Le chemin de cette station n'est pas disponible."}</p>${actionsAcces()}`;
+    brancherActions(zone);
+    if (carte) carte.setView([a.lat, a.lon], 15);
+    return;
+  }
+  const cle = JSON.stringify([a.acces, a.lat, a.lon]);
+  let chemin = memoireAcces.get(cle);
+  if (!chemin) {
+    try {
+      const reponse = await fetch("/api/trajet/acces", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...a.acces, station: [a.lat, a.lon] }),
+      });
+      const donnees = await reponse.json().catch(() => ({}));
+      if (!reponse.ok) throw new Error(donnees.detail || "Le chemin n'a pas pu être calculé.");
+      chemin = donnees;
+      memoireAcces.set(cle, chemin);
+    } catch (erreur) {
+      if (zone.isConnected) zone.innerHTML = `<p class="erreur">${echapper(erreur.message
+        || "Le chemin n'a pas pu être calculé.")} Réessayez dans un instant.</p>`;
+      return;
+    }
+  }
+  // Entre-temps, la personne a pu refermer l'arrêt ou en ouvrir un autre.
+  if (!zone.isConnected) return;
+  zone.innerHTML = decrireAcces(a, chemin);
+  brancherActions(zone);
+  dessinerAcces(a, chemin);
+}
+
+/* « km 40 », ou « km 40 du retour » pour un aller-retour, comme le tableau. */
+function kmDuTrajet(a, km) {
+  const sens = resultat.trajet.aller_retour ? (a.sens === "retour" ? " du retour" : " de l'aller") : "";
+  return `km ${virgule(km, 0)}${sens}`;
+}
+const distanceConsigne = (km) => km < 1 ? `${Math.max(10, Math.round(km * 100) * 10)} m` : `${virgule(km, 1)} km`;
+const minusculeInitiale = (x) => x.charAt(0).toLowerCase() + x.slice(1);
+const actionsAcces = () => `<p class="acces-actions"><button type="button" class="bouton-acces voir-carte">Voir sur la carte ↓</button></p>`;
+function brancherActions(zone) {
+  const bouton = zone.querySelector(".voir-carte");
+  if (bouton) bouton.addEventListener("click", () =>
+    document.getElementById("carte").scrollIntoView({ behavior: "smooth", block: "center" }));
+}
+
+function decrireAcces(a, chemin) {
+  const sortie = kmDuTrajet(a, a.acces.avant_km + chemin.sortie_km);
+  const retour = kmDuTrajet(a, a.acces.avant_km + chemin.retour_km);
+  const mesure = `${virgule(chemin.detour_km, 1)} km, ${texteMinutes(Math.round(chemin.detour_min))}`;
+  let comparaison = "";
+  if (!a.detour_mesure) comparaison = ` (le plan l'avait estimé à ≈ ${virgule(a.detour_km, 1)} km)`;
+  else if (Math.abs(chemin.detour_km - a.detour_km) >= 0.05) comparaison = ` (le plan comptait ${virgule(a.detour_km, 1)} km)`;
+  const auBord = chemin.detour_km < 0.1 && chemin.retour_km - chemin.sortie_km < 0.05;
+  const resume = auBord
+    ? `La station est au bord de votre route, au ${sortie} : pas de détour à faire.`
+    : `Détour mesuré sur la route : <b>${mesure}</b>${comparaison}. Vous quittez votre route au ${sortie}
+       et la retrouvez au ${retour}.`;
+  const consignes = chemin.consignes.map((c) => {
+    let texte = echapper(c.texte);
+    if (c.role === "sortie") texte = `Au ${sortie}, quittez votre route : ${minusculeInitiale(texte)}`;
+    if (c.role === "retour") texte = c.texte === "Vous retrouvez votre route"
+      ? `${texte} au ${retour}` : `${texte} : vous retrouvez votre route au ${retour}`;
+    const distance = c.km ? ` <span class="distance">· ${distanceConsigne(c.km)}</span>` : "";
+    return `<li${c.role === "station" ? ' class="station"' : ""}>${texte}${distance}</li>`;
+  }).join("");
+  return `<p class="acces-resume">${resume}</p>`
+    + (consignes ? `<ol class="acces-consignes">${consignes}</ol>` : "") + actionsAcces();
+}
+
+function dessinerAcces(a, chemin) {
+  if (!carte) return;
+  if (coucheAcces) coucheAcces.remove();
+  coucheAcces = L.layerGroup().addTo(carte);
+  const points = chemin.trace.length ? chemin.trace : [[a.lat, a.lon]];
+  if (points.length > 1) {
+    // Un trait foncé bordé de clair : il se détache du trajet bleu.
+    L.polyline(points, { color: encre("--surface"), weight: 9, opacity: 0.95 }).addTo(coucheAcces);
+    L.polyline(points, { color: encre("--encre"), weight: 5, opacity: 0.95 }).addTo(coucheAcces);
+  }
+  [[points[0], `Sortie : ${kmDuTrajet(a, a.acces.avant_km + chemin.sortie_km)}`],
+   [points[points.length - 1], `Retour sur la route : ${kmDuTrajet(a, a.acces.avant_km + chemin.retour_km)}`]]
+    .forEach(([point, nom]) => L.circleMarker(point, { radius: 6, color: encre("--surface"), weight: 2,
+      fillColor: encre("--encre"), fillOpacity: 1 }).bindTooltip(nom).addTo(coucheAcces));
+  // Là où le chemin atteint la station : souvent plus juste que le numéro,
+  // placé aux coordonnées du fichier officiel, parfois à cent mètres près.
+  if (chemin.station) L.circleMarker(chemin.station, { radius: 8, color: encre("--encre"), weight: 3,
+    fillColor: encre("--surface"), fillOpacity: 1 }).bindTooltip(`Station : ${echapper(a.enseigne)}`).addTo(coucheAcces);
+  carte.fitBounds(L.latLngBounds([...points, [a.lat, a.lon]]).pad(0.3), { maxZoom: 16 });
 }
 
 let graphe;

@@ -29,7 +29,7 @@ import httpx
 import numpy as np
 
 from carburants import base, config
-from carburants.trajet import couloir, itineraire, optimisation
+from carburants.trajet import acces, couloir, itineraire, optimisation
 
 # Stations dont le prix n'a pas été mis à jour depuis plus longtemps que cela :
 # probablement fermées ou abandonnées. Une station en activité change son prix
@@ -116,8 +116,8 @@ def _stations_de_la_zone(itineraires, carburant, marge_km):
         if not date:
             return [], None
         lignes = cx.execute(
-            """SELECT s.id, s.adresse, s.ville, s.enseigne, s.latitude, s.longitude,
-                      s.sur_autoroute, p.prix
+            """SELECT s.id, s.adresse, s.ville, s.code_postal, s.enseigne, s.latitude,
+                      s.longitude, s.sur_autoroute, p.prix
                FROM station s JOIN prix_station p ON p.station_id = s.id
                WHERE p.carburant = ? AND p.date = ?
                  AND s.latitude BETWEEN ? AND ? AND s.longitude BETWEEN ? AND ?""",
@@ -242,7 +242,7 @@ def _candidats(itineraires, stations_zone, detour_max_km, conso):
             accessible, detour_km, exact = couloir.accessibilite(it, proj, bool(s["sur_autoroute"]))
             if not accessible or detour_km > detour_max_km:
                 continue
-            candidats.append({
+            candidat = {
                 **s,
                 "sens": sens,
                 "km_sens": proj.position_km,
@@ -252,27 +252,88 @@ def _candidats(itineraires, stations_zone, detour_max_km, conso):
                 "detour_km": detour_km,
                 "detour_min": None,
                 "detour_exact": exact,
-            })
+            }
+            candidat["acces"] = _bornes(it, candidat, _fenetre(candidat))
+            candidats.append(candidat)
     return candidats
+
+
+# Portion de route prise de part et d'autre d'une station pour mesurer son
+# détour. Sur voie rapide, elle est large : pour rejoindre une station proche
+# à vol d'oiseau, il faut souvent sortir à l'échangeur précédent et reprendre
+# l'autoroute au suivant. Quand le chemin de la station commence ou finit au
+# bord de cette portion, on la double (deux fois au plus, sans dépasser
+# FENETRE_MAX_KM) : le meilleur chemin pouvait commencer plus tôt.
+FENETRE_VOIE_RAPIDE_KM = 20.0
+FENETRE_MAX_KM = 80.0
+ELARGISSEMENTS_MAX = 2
+COMMUN_MINI_KM = 0.3
+
+
+def _fenetre(candidat):
+    if candidat["voie_rapide"]:
+        return FENETRE_VOIE_RAPIDE_KM
+    return 3.0 + 2 * candidat["ecart_km"]
+
+
+def _bornes(it, candidat, fenetre):
+    """Les deux points de la route qui encadrent la station pour en mesurer le
+    détour, et leur position (en km depuis le début de ce sens du trajet).
+    La page s'en sert pour demander le chemin de la station."""
+    avant_km = max(candidat["km_sens"] - fenetre, 0.0)
+    apres_km = min(candidat["km_sens"] + fenetre, float(it.cumul_km[-1]))
+    return {
+        "avant": [round(x, 6) for x in it.point_a(avant_km)],
+        "apres": [round(x, 6) for x in it.point_a(apres_km)],
+        "avant_km": round(avant_km, 3),
+        "apres_km": round(apres_km, 3),
+        "eviter_autoroutes": bool(getattr(it, "eviter_autoroutes", False)),
+        # Où la station se trouve vraiment (voir acces.point_de_la_station) :
+        # son adresse, quand ses coordonnées sont approximatives ; sinon, au
+        # bord d'une voie rapide, hors aire, la route ordinaire la plus proche.
+        "accrocher": bool(candidat["voie_rapide"] and not candidat.get("sur_autoroute")),
+        "adresse": _adresse(candidat),
+    }
+
+
+def _adresse(candidat):
+    return " ".join(str(candidat.get(cle) or "").strip()
+                    for cle in ("adresse", "code_postal", "ville")).strip()
 
 
 def _mesurer_detour(itineraires, candidat):
     """Détour réel d'une station, mesuré sur la route.
 
     On prend deux points du trajet encadrant la station, puis on compare le
-    trajet qui passe par la station au trajet direct entre ces deux points.
-    Sur voie rapide, l'écart pris est large : pour rejoindre une station
-    proche à vol d'oiseau, il faut souvent sortir à l'échangeur précédent et
-    reprendre l'autoroute au suivant.
+    trajet qui passe par la station au trajet direct entre ces deux points
+    (voir acces.py). Si le chemin de la station quitte la route dès le
+    premier point, ou ne la retrouve qu'au second, la portion était trop
+    courte : on recommence sur une portion deux fois plus longue.
+
+    Renvoie le détour en km et en minutes, et les deux points retenus.
     """
     it = itineraires[candidat["sens"]]
-    fenetre = 20.0 if candidat["voie_rapide"] else 3.0 + 2 * candidat["ecart_km"]
-    avant = it.point_a(candidat["km_sens"] - fenetre)
-    apres = it.point_a(candidat["km_sens"] + fenetre)
-    station = (candidat["latitude"], candidat["longitude"])
-    via_km, via_min = itineraire.distance_via(avant, station, apres)
-    direct_km, direct_min = itineraire.distance_directe(avant, apres)
-    return max(0.0, via_km - direct_km), max(0.0, via_min - direct_min)
+    fenetre = _fenetre(candidat)
+    bornes = _bornes(it, candidat, fenetre)
+    with ThreadPoolExecutor(max_workers=1) as fond:
+        # Le trajet direct ne dépend pas de la station : on le demande
+        # pendant qu'on situe celle-ci (acces.calculer en attendra la réponse
+        # au lieu de le redemander).
+        fond.submit(itineraire.reponse, bornes["avant"], bornes["apres"],
+                    eviter_autoroutes=bornes["eviter_autoroutes"])
+        station = acces.point_de_la_station((candidat["latitude"], candidat["longitude"]),
+                                            bornes["adresse"], bornes["accrocher"])
+        for _ in range(ELARGISSEMENTS_MAX + 1):
+            bornes = _bornes(it, candidat, fenetre)
+            detour = acces.calculer(bornes["avant"], station, bornes["apres"],
+                                    bornes["eviter_autoroutes"], details=False)
+            trop_court = ((detour.commun_avant_km < COMMUN_MINI_KM and bornes["avant_km"] > 0)
+                          or (detour.commun_apres_km < COMMUN_MINI_KM
+                              and bornes["apres_km"] < float(it.cumul_km[-1])))
+            if not trop_court or fenetre >= FENETRE_MAX_KM:
+                break
+            fenetre = min(2 * fenetre, FENETRE_MAX_KM)
+    return detour.km, detour.minutes, bornes
 
 
 # Vitesse supposée sur un détour dont on n'a pas encore mesuré la durée. Elle
@@ -333,7 +394,9 @@ class _Mesureur:
                     self.avertissements.append(
                         "Certains détours n'ont pu être mesurés sur la route : ils sont estimés.")
                 continue
-            candidat["detour_km"], candidat["detour_min"] = resultat
+            candidat["detour_km"], candidat["detour_min"], *bornes = resultat
+            if bornes:
+                candidat["acces"] = bornes[0]
         return len(a_faire)
 
 
@@ -380,8 +443,8 @@ def _optimiser_en_affinant(candidats, conso, vehicule, valeur_fin, variantes,
 
 def _essayer_mesure(itineraires, candidat):
     try:
-        km, minutes = _mesurer_detour(itineraires, candidat)
-        return round(km, 2), round(minutes, 1)
+        km, minutes, bornes = _mesurer_detour(itineraires, candidat)
+        return round(km, 2), round(minutes, 1), bornes
     except itineraire.ServiceIndisponible:
         return None
 
@@ -457,6 +520,8 @@ def _decrire_arret(arret):
         # détour n'a pu être mesuré), arrondies comme sur la page.
         "detour_min_compte": _arrondi(_minutes_detour(c)),
         "detour_mesure": _detour_mesure(c),
+        # Où mesurer le chemin de la station, quand on le demande (page).
+        "acces": c.get("acces"),
         "autoroute": bool(c["sur_autoroute"]),
         "maj": c.get("maj"),
     }
@@ -868,6 +933,12 @@ def planifier(depart, arrivee, carburant, vehicule, aller_retour=False,
     avertissements = []
     stations_zone, date_releve = _stations_de_la_zone(itineraires, carburant, detour_max_km)
     candidats = _candidats(itineraires, stations_zone, detour_max_km, conso)
+    # Les adresses des stations, en un seul appel au service d'adresses, fait
+    # pendant qu'on demande les prix : la mesure des détours s'en servira
+    # (voir acces.point_de_la_station).
+    adresses = ThreadPoolExecutor(max_workers=1)
+    adresses.submit(acces.localiser_stations,
+                    [((c["latitude"], c["longitude"]), _adresse(c)) for c in candidats])
 
     source_prix = f"relevé du {date_releve}" if date_releve else "aucun relevé"
     if prix_direct and candidats:
@@ -913,6 +984,7 @@ def planifier(depart, arrivee, carburant, vehicule, aller_retour=False,
     # plans sont recalculés une dernière fois, sans rien mesurer de plus, avec
     # tous les détours connus : une mesure faite pour l'un peut changer
     # l'autre, et chaque plan doit correspondre aux détours affichés.
+    adresses.shutdown(wait=True)
     mesureur = _Mesureur(itineraires, avertissements)
     reglages = (cout_arret, valeur_temps_h)
     variantes = [reglages] + [v for v in VARIANTES_TEMPS if v != reglages]
